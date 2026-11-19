@@ -2,6 +2,7 @@ import { Fragment, Slice, type Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
 import type { AiChangesState } from '@genoffice/ui'
 import { TRACK_IGNORE } from '../editor/revisions'
+import { MAX_CHAT_ENTRIES, MAX_ROLLBACK_SNAPSHOTS } from './chat-retention'
 
 /**
  * The yellow marks over what the last AI run changed are the `aiChanged` attr
@@ -128,4 +129,314 @@ export function afterRollback<T extends RunEntry>(entries: readonly T[], index: 
         : {}),
     }
   })
+}
+
+// ── C04: the document-owned run log ─────────────────────────────────────────
+// The built-in panel's log/changes/restore references and the external bridge's
+// work receipts load the SAME per-document record. What counts as a change and
+// how a restore takes later runs back is the existing policy above — this is
+// the store both paths write and the card reads, not a new undo rule (C04U).
+
+/** C03's external work lifetime (six states), kept as the record's work state. */
+export type DocRunWorkState =
+  | 'started'
+  | 'changed'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'partially-applied'
+
+/**
+ * How the record's restore reference ended. Record expiry (the retention cap
+ * released the point) and an app restart (a reloaded record never had one) are
+ * separate states — never one "gone" bucket.
+ */
+export type DocRunRestore = 'live' | 'released' | 'restored'
+
+/** One document-owned record of a work that changed the document. */
+export interface DocRunRecord {
+  key: string
+  /** the document INSTANCE this record belongs to — records never cross documents */
+  documentKey: string
+  origin: 'builtin' | 'external'
+  /** external identity — absent for built-in chat runs */
+  runId?: string
+  connectionId?: string
+  documentId?: string
+  /** the external work's lifetime (C03 six states) */
+  workState?: DocRunWorkState
+  /** real changes that landed across the work's requests (external works) */
+  landed?: number
+  changes?: DocsRunChanges
+  /** the restore reference: the document from before the work's first change */
+  snapshot?: unknown
+  restore: DocRunRestore
+}
+
+/** the external receipt fields the log records (structural — the C03 `onRun` seam) */
+export interface DocRunReceiptLike {
+  runId: string
+  connectionId: string
+  documentId: string
+  changes: number
+  state: DocRunWorkState
+  snapshot: unknown
+}
+
+/** a record reloaded from a stored transcript: the text kept, the restore reference gone */
+export interface StoredDocRunRecord {
+  key: string
+  origin: 'builtin' | 'external'
+  runId?: string
+  connectionId?: string
+  documentId?: string
+  changes?: DocsRunChanges
+}
+
+export interface DocRunLog {
+  records(): readonly DocRunRecord[]
+  /**
+   * Bind the log to the live document instance (a fixed key, or a live
+   * provider like the renderer's document generation). Records of any other
+   * document leave with it: a replaced document never shows its cards on the
+   * next one, and its restore references are inert there.
+   */
+  setDocumentKey(key: string | (() => string)): void
+  documentKey(): string
+  /**
+   * The built-in run's tool start places its pending record (or a first change
+   * places it with its restore point): its place in the document's history
+   * follows its restore point, not its report time.
+   */
+  beginBuiltin(snapshot?: unknown): DocRunRecord
+  /**
+   * Re-place the pending record at the latest capture point — called at each
+   * tool start until the first change lands (the snapshot is captured right
+   * after the start), so a work landing before the capture stays earlier.
+   */
+  reposition(key: string): void
+  /** a run that changed nothing drops its pending record without a trace */
+  discard(key: string): void
+  /** the built-in run's outcome at run end — and its restore point at first change */
+  updateBuiltin(key: string, changes: DocsRunChanges, snapshot?: unknown): void
+  /** the CURRENT restore reference, re-read at use time — never a stale copy */
+  restoreRef(key: string): unknown
+  /** the built-in panel's finished run loads the same record the external path uses */
+  loadBuiltin(changes: DocsRunChanges, snapshot: unknown): DocRunRecord
+  /** the external bridge's `onRun` seam: every receipt emission of a work */
+  observe(receipt: DocRunReceiptLike): void
+  /** the existing rollback rule over the log: this record and every later one taken back */
+  revert(key: string): void
+  /** the card offers the existing restore only while the reference is there */
+  canRevert(key: string): boolean
+  /** records coming back from a stored transcript: visible history, no restore reference */
+  loadStored(records: readonly StoredDocRunRecord[]): void
+  subscribe(listener: () => void): () => void
+}
+
+export function createDocRunLog(): DocRunLog {
+  let entries: DocRunRecord[] = []
+  const listeners = new Set<() => void>()
+  let seq = 0
+  let keyOf: () => string = () => ''
+  /** which document INSTANCE each work was born on (first receipt = work start) */
+  const workBorn = new Map<string, string>()
+  /** works that ever held a record: once retired, the record is never rebuilt */
+  const workRecorded = new Set<string>()
+  const notify = (): void => {
+    for (const listener of listeners) listener()
+  }
+  /** every change publishes a new array: subscribers (React state) see it */
+  const publish = (next: DocRunRecord[]): void => {
+    entries = next
+    retain()
+    notify()
+  }
+  /** the chat-retention policy over the log: the newest points survive, the text stays */
+  const retain = (): void => {
+    let kept = 0
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!
+      if (entry.snapshot === undefined) continue
+      kept++
+      if (kept > MAX_ROLLBACK_SNAPSHOTS) {
+        // released, not deleted: the card shows the run as expired from here
+        entries[i] = { ...entry, snapshot: undefined, restore: 'released' }
+      }
+    }
+    if (entries.length > MAX_CHAT_ENTRIES) {
+      entries = entries.slice(entries.length - MAX_CHAT_ENTRIES)
+    }
+  }
+  return {
+    records: () => entries,
+    setDocumentKey(key) {
+      keyOf = typeof key === 'string' ? () => key : key
+      const current = keyOf()
+      publish(entries.filter((entry) => entry.documentKey === current))
+    },
+    documentKey: () => keyOf(),
+    beginBuiltin(snapshot) {
+      const record: DocRunRecord = {
+        key: `builtin:${++seq}`,
+        documentKey: keyOf(),
+        origin: 'builtin',
+        // pending until the first change lands: no card claims a change yet
+        ...(snapshot !== undefined ? { changes: { state: 'applied' }, snapshot } : {}),
+        restore: 'live',
+      }
+      publish([...entries, record])
+      return record
+    },
+    reposition(key) {
+      const index = entries.findIndex((entry) => entry.key === key)
+      if (index < 0 || index === entries.length - 1) return
+      const entry = entries[index]!
+      publish([...entries.filter((_, i) => i !== index), entry])
+    },
+    discard(key) {
+      const index = entries.findIndex((entry) => entry.key === key)
+      if (index < 0) return
+      publish(entries.filter((_, i) => i !== index))
+    },
+    updateBuiltin(key, changes, snapshot) {
+      publish(
+        entries.map((entry) =>
+          entry.key === key
+            ? {
+                ...entry,
+                changes,
+                ...(snapshot !== undefined ? { snapshot, restore: 'live' as const } : {}),
+              }
+            : entry,
+        ),
+      )
+    },
+    restoreRef(key) {
+      return entries.find((entry) => entry.key === key && entry.documentKey === keyOf())?.snapshot
+    },
+    loadBuiltin(changes, snapshot) {
+      const record: DocRunRecord = {
+        key: `builtin:${++seq}`,
+        documentKey: keyOf(),
+        origin: 'builtin',
+        changes,
+        snapshot,
+        restore: 'live',
+      }
+      publish([...entries, record])
+      return record
+    },
+    observe(receipt) {
+      const key = `external:${receipt.connectionId}\u0000${receipt.runId}`
+      // P0: the work's document INSTANCE is bound at its first receipt (work
+      // start). A late receipt of a replaced document — a teardown cancel with
+      // a positive count, say — never loads on the next one.
+      const born = workBorn.get(key)
+      if (born !== undefined && born !== keyOf()) return
+      workBorn.set(key, born ?? keyOf())
+      const index = entries.findIndex((entry) => entry.key === key)
+      if (index < 0) {
+        // only a confirmed work appears: reads, dry-runs and works that never
+        // changed the document leave no record and no card
+        if (receipt.changes <= 0) return
+        // a work that once held a record never gets a second one: whatever
+        // retired the record (the retention cap pushing it out, a replaced
+        // document) retired its restore point with it, and a late receipt —
+        // carrying the C03 snapshot along — must not revive an expired point
+        if (workRecorded.has(key)) return
+        workRecorded.add(key)
+        publish([
+          ...entries,
+          {
+            key,
+            documentKey: keyOf(),
+            origin: 'external',
+            runId: receipt.runId,
+            connectionId: receipt.connectionId,
+            documentId: receipt.documentId,
+            workState: receipt.state,
+            landed: receipt.changes,
+            changes: { state: 'applied' },
+            snapshot: receipt.snapshot ?? undefined,
+            restore: 'live',
+          },
+        ])
+        return
+      }
+      const existing = entries[index]!
+      // the work lifetime moves; the restore point never does (it is the work's
+      // single pre-change point) and a released/reverted one is never resurrected
+      const lateSnapshot =
+        existing.snapshot === undefined &&
+        existing.restore === 'live' &&
+        existing.changes?.state === 'applied' &&
+        receipt.snapshot != null
+          ? receipt.snapshot
+          : undefined
+      const updated: DocRunRecord = {
+        ...existing,
+        workState: receipt.state,
+        landed: receipt.changes,
+        ...(lateSnapshot !== undefined ? { snapshot: lateSnapshot } : {}),
+      }
+      publish(entries.map((entry, i) => (i === index ? updated : entry)))
+    },
+    revert(key) {
+      const index = entries.findIndex(
+        (entry) => entry.key === key && entry.documentKey === keyOf(),
+      )
+      if (index < 0) return
+      publish(afterRollback(entries, index))
+    },
+    canRevert(key) {
+      const entry = entries.find((record) => record.key === key)
+      return (
+        entry !== undefined &&
+        entry.documentKey === keyOf() &&
+        entry.changes?.state === 'applied' &&
+        entry.snapshot !== undefined
+      )
+    },
+    loadStored(records) {
+      const next = [...entries]
+      for (const record of records) {
+        workRecorded.add(record.key)
+        const stored: DocRunRecord = {
+          ...record,
+          documentKey: keyOf(),
+          snapshot: undefined,
+          restore: 'restored',
+        }
+        const index = next.findIndex((entry) => entry.key === stored.key)
+        if (index >= 0) next[index] = stored
+        else next.push(stored)
+      }
+      publish(next)
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
+/** The one document-owned log of this renderer (= this document's tab). */
+let sharedDocRunLog: DocRunLog | null = null
+
+export function documentRunLog(): DocRunLog {
+  sharedDocRunLog ??= createDocRunLog()
+  return sharedDocRunLog
+}
+
+/** tests: the next document starts with an empty log */
+export function resetDocumentRunLog(): void {
+  sharedDocRunLog = null
+}
+
+/** the ready-made `onRun` seam: the external bridge's receipts load the shared log */
+export function observeDocumentRun(receipt: DocRunReceiptLike): void {
+  documentRunLog().observe(receipt)
 }

@@ -115,9 +115,11 @@ import {
   afterRollback,
   clearAiMarksTransaction,
   countAiMarkedBlocks,
+  documentRunLog,
   hasLaterAppliedRun,
   isAiMarksClear,
   runChangesState,
+  type DocRunRecord,
   type DocsRunChanges,
 } from './run-changes'
 import { createElectronTransport } from './transport'
@@ -246,6 +248,8 @@ interface ChatEntry {
   snapshot?: ProseMirrorNode
   /** what the run changed, for its changes card; set on the run's last reply when it edited */
   changes?: DocsRunChanges
+  /** C04: the document-owned record this run loaded — a restore keeps the log in step */
+  runKey?: string
   /** attachments consumed from the composer by this user message (read-only echo chips) */
   attachments?: AttachmentMeta[]
   /** the selection this user message targeted, frozen at send */
@@ -273,6 +277,8 @@ interface StoredEntry {
   skillProposals?: string[]
   memory?: ProjectMemoryLine[]
   otherEditorTools?: ProjectChatEntry['otherEditorTools']
+  /** C04: the run's work record (state + count, never a restore reference) */
+  runChanges?: DocsRunChanges
 }
 
 /** One message of a stored conversation, as the read-only transcript shows it */
@@ -302,6 +308,8 @@ function storedEntryOf(m: StoredEntry): ChatEntry {
     ...(m.skillProposals ? { skillProposals: m.skillProposals } : {}),
     ...(m.memory && m.memory.length > 0 ? { memory: m.memory } : {}),
     ...(m.otherEditorTools ? { otherEditorTools: m.otherEditorTools } : {}),
+    // C04: the run's work record comes back without a restore reference
+    ...(m.runChanges ? { changes: m.runChanges } : {}),
   }
 }
 
@@ -927,15 +935,40 @@ export function AiPanel({
    * revisions show the changes and the card names no count. Refs only: the loop keeps
    * the closure of the first render.
    */
-  const takeRunChanges = (): { changes: DocsRunChanges } | Record<string, never> => {
-    if (!runSnapshotRef.current) return {}
-    if (trackChangesRef.current) return { changes: { state: 'applied' } }
+  const takeRunChanges = (): { changes: DocsRunChanges; runKey?: string } | Record<string, never> => {
+    if (!runSnapshotRef.current) {
+      // a run that changed nothing leaves no record: its pending record goes
+      if (runLogKeyRef.current) {
+        documentRunLog().discard(runLogKeyRef.current)
+        runLogKeyRef.current = null
+      }
+      return {}
+    }
+    if (trackChangesRef.current) {
+      return { changes: { state: 'applied' }, ...loadBuiltinRun({ state: 'applied' }) }
+    }
     const count = countAiMarkedBlocks(editorRef.current.state.doc)
     if (count > 0) {
       marksShownRef.current = true
       setMarksShown(true)
     }
-    return { changes: { state: 'applied', ...(count > 0 ? { count } : {}) } }
+    const changes: DocsRunChanges = { state: 'applied', ...(count > 0 ? { count } : {}) }
+    return { changes, ...loadBuiltinRun(changes) }
+  }
+  /**
+   * C04: the finished run loads the same document-owned record the external
+   * path loads — one log, one card, the existing restore rules only. The
+   * record was begun at the run's first change; this records its outcome (and
+   * covers a run that reported twice: done after error — one record either way).
+   */
+  const loadBuiltinRun = (changes: DocsRunChanges): { runKey: string } => {
+    const log = documentRunLog()
+    if (runLogKeyRef.current) {
+      log.updateBuiltin(runLogKeyRef.current, changes)
+    } else {
+      runLogKeyRef.current = log.loadBuiltin(changes, runSnapshotRef.current ?? undefined).key
+    }
+    return { runKey: runLogKeyRef.current }
   }
   /**
    * A new run or chat starts without the last run's marks. With tracking off no block
@@ -971,6 +1004,8 @@ export function AiPanel({
   /** document state before the run's first edit — attached to the turn's final
       segment at run end (mid-turn segments never show the action toolbar) */
   const runSnapshotRef = useRef<ProseMirrorNode | null>(null)
+  /** C04: the document-owned record of the run in flight (one per run, set at run end) */
+  const runLogKeyRef = useRef<string | null>(null)
   /** last sent instruction, for one-click retry */
   const lastInstructionRef = useRef('')
   /** Tool activity of the whole run (with args/output, accumulated across turns) — for full
@@ -992,6 +1027,16 @@ export function AiPanel({
     // skill cards come back closed; a saved card's record is not part of the conversation
     const msgs = skillCardsRef.current.restore(stored)
     setHistoricChat(msgs.map(storedEntryOf))
+    // C04: the persisted work records reload into the document-owned log as
+    // `restored` — visible history, no restore reference (a restart is not an
+    // expiry; neither offers an actionable undo)
+    documentRunLog().loadStored(
+      msgs.flatMap((m, i) =>
+        m.role === 'assistant' && m.runChanges
+          ? [{ key: `stored:${i}`, origin: 'builtin' as const, changes: m.runChanges }]
+          : [],
+      ),
+    )
     // the next request re-reads the current text of the skills this conversation used
     skillsRef.current.restoreHistory(
       msgs.map((m) => (m.role === 'user' ? skillChipRefsOf(m.skills) : undefined)),
@@ -1290,6 +1335,14 @@ export function AiPanel({
       events: {
         onText: (text) => patchLastAssistant({ text }),
         onToolStart: (call) => {
+          // C04: the record takes its place at the restore point — the snapshot
+          // is captured right after this start, so the pending record is
+          // re-placed here until the first change lands (a work landing before
+          // the capture stays earlier in the history)
+          if (!runSnapshotRef.current) {
+            if (!runLogKeyRef.current) runLogKeyRef.current = documentRunLog().beginBuiltin().key
+            else documentRunLog().reposition(runLogKeyRef.current)
+          }
           // Live "running" chip: replaced in place by onToolExecuted
           patchLastAssistant((last) => ({
             tools: [
@@ -1300,7 +1353,21 @@ export function AiPanel({
         },
         onToolExecuted: ({ call, execution, snapshotBefore }) => {
           // The run's first pre-edit state wins so one roll-back undoes the whole run
-          if (snapshotBefore && !runSnapshotRef.current) runSnapshotRef.current = snapshotBefore
+          if (snapshotBefore && !runSnapshotRef.current) {
+            runSnapshotRef.current = snapshotBefore
+            // C04: the record was placed at the tool start; here it gets its
+            // restore point and first outcome (a run that reported twice still
+            // keeps one record)
+            if (runLogKeyRef.current) {
+              documentRunLog().updateBuiltin(
+                runLogKeyRef.current,
+                { state: 'applied' },
+                snapshotBefore,
+              )
+            } else {
+              runLogKeyRef.current = documentRunLog().beginBuiltin(snapshotBefore).key
+            }
+          }
           // tracking off: the edit is accepted, its yellow marks stay until the next run (or
           // the card's clear); tracking on: revisions stay pending, handled in the Review tab
           // mind maps ride the UI-only display side channel onto the message
@@ -1362,7 +1429,11 @@ export function AiPanel({
             text: finalText || (last.tools?.length ? last.text : tModule('aiNoReply')),
             // A stop mid-tool can leave a running placeholder behind — drop it
             tools: last.tools?.filter((tl) => !tl.running),
-            snapshot: runSnapshotRef.current ?? undefined,
+            // C04: the restore reference is re-read from the log — a record the
+            // retention cap already released leaves no undo point here either
+            snapshot: runChanges.runKey
+              ? (documentRunLog().restoreRef(runChanges.runKey) as ProseMirrorNode | undefined)
+              : undefined,
             ...runChanges,
           }))
           setBusy(false)
@@ -1393,7 +1464,10 @@ export function AiPanel({
                 error,
                 ...(errorCause ? { errorCause } : {}),
                 tools: last.tools?.filter((tl) => !tl.running),
-                snapshot: runSnapshotRef.current ?? undefined,
+                // C04: re-read from the log, like the done path
+                snapshot: runChanges.runKey
+                  ? (documentRunLog().restoreRef(runChanges.runKey) as ProseMirrorNode | undefined)
+                  : undefined,
                 ...runChanges,
               }
             }
@@ -1603,6 +1677,7 @@ export function AiPanel({
     lastInstructionRef.current = instruction
     runToolsRef.current = []
     runSnapshotRef.current = null
+    runLogKeyRef.current = null
     runUsageRef.current = undefined
     dropRunMarks()
     stickToBottomRef.current = true
@@ -1871,9 +1946,81 @@ export function AiPanel({
     // The document rewound to before this turn: this and every later run are taken
     // back, and their rollback points now describe discarded futures
     setChat((prev) => afterRollback(prev, entryIdx))
+    // C04: the document-owned log follows the same rule — its records include
+    // external works, which are not chat entries
+    const runKey = chatNowRef.current[entryIdx]?.runKey
+    if (runKey) documentRunLog().revert(runKey)
   }
   /** the newest run that changed the document: the marks on the page are its */
   const lastChangesIdx = chat.map((entry) => entry.changes !== undefined).lastIndexOf(true)
+
+  // ── C04: the document-owned log — external works share the card and the restore ──
+  const [logRecords, setLogRecords] = useState<readonly DocRunRecord[]>(() =>
+    documentRunLog().records(),
+  )
+  /**
+   * Chat entries mirror the shared log: a restore or a retention release moves
+   * the log's verdicts first, and the chat's card reads the same outcome. The
+   * mirror only ever takes the entry's restore reference away, never re-adds
+   * one the transcript dropped (memory bound stays).
+   */
+  const syncChatToLog = () => {
+    const log = documentRunLog()
+    setChat((prev) => {
+      let touched = false
+      const next = prev.map((entry) => {
+        if (!entry.runKey || !entry.changes) return entry
+        const record = log.records().find((r) => r.key === entry.runKey)
+        if (!record) return entry
+        const changes = record.changes ?? entry.changes
+        const snapshot =
+          record.snapshot !== undefined && entry.snapshot !== undefined ? entry.snapshot : undefined
+        if (changes.state === entry.changes!.state && snapshot === entry.snapshot) return entry
+        touched = true
+        return { ...entry, changes, snapshot }
+      })
+      return touched ? next : prev
+    })
+  }
+  // the log belongs to this document INSTANCE: records of a replaced document
+  // leave with it and its restore references are inert on the next one (P0)
+  useEffect(() => {
+    documentRunLog().setDocumentKey(() => String(currentDocGeneration()))
+  }, [])
+  useEffect(
+    () => {
+      const unsubscribe = documentRunLog().subscribe(() => {
+        setLogRecords(documentRunLog().records())
+        syncChatToLog()
+      })
+      // anything published before this subscriber registered (the document
+      // binding above) is reflected here, not missed
+      setLogRecords(documentRunLog().records())
+      syncChatToLog()
+      return unsubscribe
+    },
+    [],
+  )
+  /** the existing restore callback of the shared card, for external records */
+  const revertLogRecord = (record: DocRunRecord) => {
+    // re-validated at click time: the restore reference is re-read from THIS
+    // document's live log — never from a stale copy, never for another instance
+    const log = documentRunLog()
+    if (!log.canRevert(record.key)) return
+    const snapshot = log.restoreRef(record.key)
+    if (!snapshot) return
+    restoreRollbackSnapshot(editor, snapshot as ProseMirrorNode)
+    marksShownRef.current = false
+    setMarksShown(false)
+    log.revert(record.key)
+    syncChatToLog()
+  }
+  /** whether the log holds a later applied run after this record (shared rule) */
+  const laterInLog = (runKey: string): boolean => {
+    const records = documentRunLog().records()
+    const index = records.findIndex((r) => r.key === runKey)
+    return index >= 0 && hasLaterAppliedRun(records, index)
+  }
 
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => () => resizeCleanupRef.current?.(), [])
@@ -2008,6 +2155,15 @@ export function AiPanel({
                 {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
                 <SkillUsedNotes tools={entry.tools} />
                 {project.messageParts(entry)}
+                {/* C04: a restored work record's card — expired, never an actionable undo */}
+                {entry.changes && (
+                  <AiChangesCard
+                    lang={lang}
+                    state={runChangesState(entry.changes, entry.snapshot)}
+                    count={entry.changes.count}
+                    canRevert={false}
+                  />
+                )}
                 {entry.skillProposals?.map((key) => skillCards.render(key))}
                 {entry.text && (
                   <div dir="auto">
@@ -2136,10 +2292,19 @@ export function AiPanel({
                   lang={lang}
                   state={runChangesState(entry.changes, entry.snapshot)}
                   count={entry.changes.count}
-                  canRevert={!busy}
-                  revertsLater={hasLaterAppliedRun(chat, i)}
+                  canRevert={
+                    !busy &&
+                    entry.snapshot !== undefined &&
+                    (entry.runKey ? documentRunLog().canRevert(entry.runKey) : true)
+                  }
+                  revertsLater={entry.runKey ? laterInLog(entry.runKey) : hasLaterAppliedRun(chat, i)}
                   onRevert={() => {
-                    if (entry.snapshot) rollback(i, entry.snapshot)
+                    // C04: the restore reference is re-read from the live log at
+                    // click time — the chat copy never restores on its own
+                    const snapshot = entry.runKey
+                      ? documentRunLog().restoreRef(entry.runKey)
+                      : entry.snapshot
+                    if (snapshot) rollback(i, snapshot as ProseMirrorNode)
                   }}
                   // the marks are the newest run's: only its card clears them
                   onClearMarks={marksShown && i === lastChangesIdx ? clearMarks : null}
@@ -2214,6 +2379,25 @@ export function AiPanel({
             </div>
           )
         })}
+        {/* C04: document-owned records of external works — the shared card and the existing restore */}
+        {logRecords
+          .filter(
+            (record) =>
+              record.origin === 'external' && record.documentKey === String(currentDocGeneration()),
+          )
+          .map((record) => (
+            <div key={record.key} className="ai-run-log-record">
+              <AiChangesCard
+                lang={lang}
+                state={runChangesState(record.changes!, record.snapshot)}
+                count={record.changes?.count}
+                canRevert={!busy && documentRunLog().canRevert(record.key)}
+                revertsLater={hasLaterAppliedRun(logRecords, logRecords.indexOf(record))}
+                onRevert={() => revertLogRecord(record)}
+                onClearMarks={null}
+              />
+            </div>
+          ))}
         {skillTemplates.notes}
         {/* an MCP tool waiting for the person's yes (user MCP spec 7.4) */}
         <McpPermissionCard lang={lang} />
