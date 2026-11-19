@@ -340,6 +340,15 @@ export interface McpCommandMessage {
   requestId: string
   command: McpEditorCommand
   payload: unknown
+  /**
+   * C02 (G-B): the document revision this request was bound to — the revision
+   * its caller last observed (from read_document or a previous write result).
+   * The renderer refuses a mutating command whose revision no longer matches
+   * the live document, so a write based on an old state never lands. Omitted
+   * for reads (they are how a caller observes the current revision) and for
+   * callers that carry no binding.
+   */
+  expectedRevision?: number
 }
 
 export interface McpCommandResult {

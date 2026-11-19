@@ -9,9 +9,13 @@ import { McpServerService } from '../../src/main/mcp/mcp-server'
 import {
   closeSavePath,
   createOpenDocumentTools,
+  createTargetBindingRegistry,
   documentFormat,
+  isBindingHandle,
   resolveOpenDocument,
   type OpenDocumentsControl,
+  type OpenDocumentsDeps,
+  type TargetBindingRegistry,
 } from '../../src/main/mcp/tools/open-documents-tools'
 
 /**
@@ -49,11 +53,18 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-async function startService(control?: OpenDocumentsControl): Promise<void> {
+async function startService(
+  control?: OpenDocumentsControl,
+  extra: Partial<OpenDocumentsDeps> = {},
+): Promise<void> {
   const port = await freePort()
   service = new McpServerService({
     port,
-    tools: createOpenDocumentTools({ defaultSaveDir: () => dir, ...(control ? { control } : {}) }),
+    tools: createOpenDocumentTools({
+      defaultSaveDir: () => dir,
+      ...(control ? { control } : {}),
+      ...extra,
+    }),
   })
   await service.start()
   client = new Client({ name: 'open-documents-test', version: '0.0.0' })
@@ -419,5 +430,277 @@ describe('open_documents tool', () => {
     const result = await client!.callTool({ name: 'open_documents', arguments: { action: 'list' } })
     expect(result.isError).toBe(true)
     expect(textOf(result.content)).toContain('IeumOffice is not running')
+  })
+})
+
+/**
+ * C02 (G-A) — connection-identified document target bindings, policy-neutral
+ * structure: a write bound to one open document carries the identity it was
+ * bound under, and a released / expired / other-document / stale binding is
+ * refused. The display title is never authority. (Whether every connection
+ * must hold a binding at all is the separate trust-policy gate, not this.)
+ */
+describe('document target bindings', () => {
+  function registryAt(now = 1_000, ttlMs = 60_000): TargetBindingRegistry {
+    return createTargetBindingRegistry({ now: () => now, ttlMs })
+  }
+
+  it('bind records the connection identity, the pinned tab and the revision it saw', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(binding.connectionId).toBe('conn-A')
+    expect(binding.tabId).toBe('t1')
+    expect(binding.revision).toBe(4)
+    expect(binding.expiresAt).toBe(61_000)
+    expect(registry.check(binding.id)).toEqual(expect.objectContaining({ tabId: 't1', revision: 4 }))
+  })
+
+  it('refuses a write through a released binding (해제)', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(registry.release(binding.id)).toBe(true)
+    expect(() => registry.check(binding.id)).toThrow(/released/)
+  })
+
+  it('refuses a write through an expired binding (만료)', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(() => registry.check(binding.id, { now: 61_001 })).toThrow(/expired/)
+  })
+
+  it('refuses a binding used against another document (다른 문서)', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(() => registry.check(binding.id, { tabId: 't2' })).toThrow(/another document/)
+  })
+
+  it('refuses a stale binding whose document moved on (오래된 대상)', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(() => registry.check(binding.id, { currentRevision: 5 })).toThrow(/stale/)
+    expect(() => registry.check(binding.id, { currentRevision: 4 })).not.toThrow()
+  })
+
+  it('refuses a binding of another connection where the caller identity is known', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(() => registry.check(binding.id, { connectionId: 'conn-B' })).toThrow(/another connection/)
+    expect(() => registry.check(binding.id, { connectionId: 'conn-A' })).not.toThrow()
+  })
+
+  it('closing or replacing a document releases every binding pinned to it', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(registry.releaseTab('t1')).toBe(1)
+    expect(() => registry.check(binding.id)).toThrow(/released/)
+  })
+
+  it('observe advances the binding to the revision its holder has seen', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    expect(registry.observe(binding.id, 7)).toBe(true)
+    expect(() => registry.check(binding.id, { currentRevision: 7 })).not.toThrow()
+    expect(() => registry.check(binding.id, { currentRevision: 4 })).toThrow(/stale/)
+  })
+
+  it('a binding handle resolves to its pinned tab — the tab identity, not the file path', () => {
+    const registry = registryAt()
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't3',
+      format: 'pptx',
+      revision: 1,
+    })
+    expect(isBindingHandle(binding.id)).toBe(true)
+    expect(isBindingHandle('t3')).toBe(false)
+    expect(resolveOpenDocument(DOCUMENTS, binding.id, { bindings: registry })?.id).toBe('t3')
+  })
+
+  it('an unknown or released handle is refused with guidance instead of resolving', () => {
+    const registry = registryAt()
+    expect(() => resolveOpenDocument(DOCUMENTS, 'bnd:made-up', { bindings: registry })).toThrow(
+      /bind the document/i,
+    )
+    const binding = registry.bind({
+      connectionId: 'conn-A',
+      tabId: 't3',
+      format: 'pptx',
+      revision: 1,
+    })
+    registry.release(binding.id)
+    expect(() => resolveOpenDocument(DOCUMENTS, binding.id, { bindings: registry })).toThrow(
+      /released/,
+    )
+  })
+
+  it('a display title is not authority: it never resolves as a document target', () => {
+    // t1 is titled "one.docx" — a caller knowing only the title gets no document
+    expect(resolveOpenDocument(DOCUMENTS, 'one.docx')).toBeUndefined()
+    expect(resolveOpenDocument(DOCUMENTS, 'Untitled')).toBeUndefined()
+  })
+})
+
+describe('open_documents bind/unbind (target binding lifecycle)', () => {
+  function bindingControl(overrides: Partial<OpenDocumentsControl> = {}): OpenDocumentsControl {
+    return controlOf({
+      readState: vi.fn(async (tab: OpenDocumentTab) => ({
+        text: `live text of ${tab.id}`,
+        revision: 5,
+        selection: { from: 1, to: 4, empty: false, text: 'abc' },
+      })),
+      ...overrides,
+    })
+  }
+
+  it('bind pins the target and reports the pre-save content, selection and revision', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const result = jsonOf(
+      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+    )
+    expect(result.bound).toBe(true)
+    expect(isBindingHandle(String(result.id))).toBe(true)
+    expect(result.tabId).toBe('t1')
+    expect(result.revision).toBe(5)
+    expect(result.content).toBe('live text of t1')
+    expect(result.selection).toEqual({ from: 1, to: 4, empty: false, text: 'abc' })
+  })
+
+  it('bind refuses a document that reports no revision (only Word documents bind here)', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const sheets = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'bind', target: 't2' },
+    })
+    expect(sheets.isError).toBe(true)
+    expect(textOf(sheets.content)).toMatch(/Word document/)
+  })
+
+  it('bind refuses a display title — the title is not authority', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const result = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'bind', target: 'Untitled' },
+    })
+    expect(result.isError).toBe(true)
+    expect(textOf(result.content)).toContain('no open document matches')
+  })
+
+  it('unbind releases the binding and later use of the handle is refused', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const bound = jsonOf(
+      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+    )
+    const handle = String(bound.id)
+    const unbound = jsonOf(
+      await client!.callTool({
+        name: 'open_documents',
+        arguments: { action: 'unbind', target: handle },
+      }),
+    )
+    expect(unbound.unbound).toBe(true)
+    const refused = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'read', target: handle },
+    })
+    expect(refused.isError).toBe(true)
+    expect(textOf(refused.content)).toMatch(/released/)
+  })
+
+  it('closing the document releases its bindings (문서 닫기·교체 시 오래된 대상 거절)', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const bound = jsonOf(
+      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+    )
+    const handle = String(bound.id)
+    const closed = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'close', target: 't1' },
+    })
+    expect(closed.isError).toBeFalsy()
+    const refused = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'read', target: handle },
+    })
+    expect(refused.isError).toBe(true)
+    expect(textOf(refused.content)).toMatch(/released/)
+  })
+
+  it('a binding of another connection is refused where the caller identity is known', async () => {
+    const registry = createTargetBindingRegistry()
+    await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
+    const bound = jsonOf(
+      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+    )
+    const handle = String(bound.id)
+    // a second, valid connection that knows the handle but holds no binding on it
+    await client?.close()
+    client = undefined
+    await service?.stop()
+    service = undefined
+    await startService(bindingControl(), { connectionId: 'conn-B', bindings: registry })
+    const refused = await client!.callTool({
+      name: 'open_documents',
+      arguments: { action: 'unbind', target: handle },
+    })
+    expect(refused.isError).toBe(true)
+    expect(textOf(refused.content)).toMatch(/another connection/)
+  })
+
+  it('bind and unbind are unavailable where the control does not support binding', async () => {
+    // the agent-session surface withholds readState, so binding stays out of it
+    await startService(controlOf())
+    for (const action of ['bind', 'unbind'] as const) {
+      const result = await client!.callTool({
+        name: 'open_documents',
+        arguments: { action, target: 't1' },
+      })
+      expect(result.isError).toBe(true)
+      expect(textOf(result.content)).toMatch(/not available/)
+    }
   })
 })

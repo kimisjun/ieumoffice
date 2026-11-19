@@ -1,7 +1,11 @@
 import type { WebContents } from 'electron'
 import type { OpenDocumentTab } from '../../shared/tabs-api'
 import type { OpenDocumentsControl } from './tools/open-documents-tools'
-import { closeSavePath, resolveOpenDocumentOfFamily } from './tools/open-documents-tools'
+import {
+  closeSavePath,
+  resolveOpenDocumentOfFamily,
+  type TargetBindingRegistry,
+} from './tools/open-documents-tools'
 import type { DocsControl } from './tools/document-tools'
 import type { SlidesControl } from './tools/slides-tools'
 import type { SheetsControl } from './tools/sheets-tools'
@@ -124,6 +128,12 @@ export interface OpenTargetDeps {
    * raising the window is a stronger action than switching a tab inside it.
    */
   revealWindow?: (tabId: string) => void
+  /**
+   * C02 (G-A): the target-binding registry `bnd:` handles resolve against
+   * (the shared one by default), so a content tool's `document` argument can be
+   * a binding handle with its refusals (released/expired/other document/stale).
+   */
+  bindings?: TargetBindingRegistry
 }
 
 /**
@@ -141,7 +151,9 @@ export function createOpenTargetResolver(
 ): (target: string, family: EditorFamily, options?: { focus?: boolean }) => Promise<number> {
   return async (target, family, options) => {
     const documents = await deps.list()
-    const doc = resolveOpenDocumentOfFamily(documents, target, family)
+    const doc = resolveOpenDocumentOfFamily(documents, target, family, {
+      ...(deps.bindings ? { bindings: deps.bindings } : {}),
+    })
     const contents = await deps.webContentsFor(doc.id)
     if (!contents || contents.isDestroyed()) {
       throw new Error(`"${doc.title}" is no longer open`)
@@ -289,6 +301,8 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
     list: deps.list,
 
     read: readDocument,
+    // C02: the state a target binding records (bind validates its shape)
+    readState: readDocument,
 
     save: async (tab) => {
       // the caller's snapshot may predate an edit: settle against the live state

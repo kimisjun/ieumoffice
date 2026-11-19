@@ -9,7 +9,10 @@ import {
   createOpenTargetResolver,
 } from '../../src/main/mcp/open-documents-bridge'
 import type { OpenDocumentsBridgeDeps } from '../../src/main/mcp/open-documents-bridge'
-import { createOpenDocumentTools } from '../../src/main/mcp/tools/open-documents-tools'
+import {
+  createOpenDocumentTools,
+  createTargetBindingRegistry,
+} from '../../src/main/mcp/tools/open-documents-tools'
 
 /**
  * `open_documents` close/read through the shell-side control.
@@ -470,5 +473,53 @@ describe('open target resolver: focusing the document the agent edits', () => {
       webContentsFor: () => contentsFor(),
     })
     await expect(resolve('t4', 'xlsx', { focus: true })).rejects.toThrow(/Word document/)
+  })
+})
+
+describe('open_documents target binding support (C02)', () => {
+  it('the open-target resolver resolves a binding handle to its pinned tab', async () => {
+    const bindings = createTargetBindingRegistry()
+    const doc = tab({
+      id: 't1',
+      kind: 'docs',
+      title: 'one.docx',
+      filePath: 'C:/docs/one.docx',
+      active: true,
+    })
+    const binding = bindings.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 3,
+    })
+    const resolve = createOpenTargetResolver({
+      list: async () => [doc],
+      webContentsFor: () => contentsFor(),
+      bindings,
+    })
+    // the handle pins the tab identity — the content tools land on that document
+    await expect(resolve(binding.id, 'docx')).resolves.toBe(7)
+    // and a released handle resolves nothing (해제)
+    bindings.release(binding.id)
+    await expect(resolve(binding.id, 'docx')).rejects.toThrow(/released/)
+  })
+
+  it('readState reports the live document state a binding records', async () => {
+    const runCommand = vi.fn(async () => ({
+      text: 'live',
+      revision: 6,
+      selection: { from: 0, to: 0, empty: true, text: '' },
+    }))
+    const { deps } = await controlWith([tab({ id: 'd1', kind: 'docs', title: 'one.docx' })], {
+      docs: { openBlankTab: () => 7, runCommand },
+    })
+    const control = createOpenDocumentsControl(deps)
+    const state = (await control.readState?.({
+      id: 'd1',
+      kind: 'docs',
+      title: 'one.docx',
+    } as never)) as { revision?: unknown }
+    expect(runCommand).toHaveBeenCalledWith(7, 'read_document', {})
+    expect(state.revision).toBe(6)
   })
 })

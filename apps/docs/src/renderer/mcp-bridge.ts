@@ -1,6 +1,6 @@
 import type { Editor } from '@tiptap/react'
 import { BLANK_BULLET_NUM_ID, BLANK_ORDERED_NUM_ID } from '@genoffice/docx-engine'
-import type { McpCommandMessage, McpEditorCommand } from '../shared/ipc'
+import type { McpCommandMessage } from '../shared/ipc'
 import { executeTool, markDocSeen } from './ai/tools'
 import { findNumId, type NumIds } from './ai/protocol'
 import { save, type FileActionContext } from './file-actions'
@@ -78,6 +78,55 @@ function clearAiChangedFlags(editor: Editor): void {
 }
 
 /**
+ * C02 (G-B): the document revision one bridge observes. Every content change —
+ * a user edit, an AI edit, another connection's write, the document being
+ * replaced in this tab — produces a new ProseMirror document node, so the
+ * counter advances exactly when the content moved on (a selection-only change
+ * keeps the node identical, as the rollback freeze relies on too). Reads report
+ * the current revision and writes carry the revision their caller last saw;
+ * that per-request check is what the shared stale-index baseline cannot do,
+ * because any other reader refreshes that baseline for everyone.
+ */
+interface RevisionTracker {
+  doc: unknown
+  revision: number
+}
+
+function createRevisionTracker(): RevisionTracker {
+  return { doc: undefined, revision: 0 }
+}
+
+function revisionOf(tracker: RevisionTracker, editor: Editor): number {
+  const doc = editor.state.doc
+  if (doc !== tracker.doc) {
+    tracker.doc = doc
+    tracker.revision += 1
+  }
+  return tracker.revision
+}
+
+/** the live selection range a binding records (empty selection records its caret) */
+export interface SelectionBinding {
+  from: number
+  to: number
+  empty: boolean
+  text: string
+}
+
+function selectionOf(editor: Editor): SelectionBinding {
+  const { from, to, empty } = editor.state.selection
+  return { from, to, empty, text: empty ? '' : editor.state.doc.textBetween(from, to, ' ') }
+}
+
+/** the pre-change evidence a write reports: what it bound to before mutating */
+function captureBinding(
+  editor: Editor,
+  revision: number,
+): { preChange: unknown; selection: SelectionBinding; revision: number } {
+  return { preChange: editor.state.doc.toJSON(), selection: selectionOf(editor), revision }
+}
+
+/**
  * The executors are shared with the in-app agent, whose tool set includes
  * `get_document_context`. That name does not exist on the MCP surface, where the
  * same readout is `read_document` — so hinting at it would send an external
@@ -89,12 +138,29 @@ function mcpErrorText(output: string): string {
 
 async function runCommand(
   deps: McpBridgeDeps,
-  command: McpEditorCommand,
-  payload: unknown,
+  tracker: RevisionTracker,
+  message: Pick<McpCommandMessage, 'command' | 'payload' | 'expectedRevision'>,
 ): Promise<unknown> {
+  const { command, payload } = message
   const ctx = deps.getCtx()
   const editor = ctx.editor
   if (!editor || !ctx.doc) throw new Error('the document is not ready')
+  const currentRevision = revisionOf(tracker, editor)
+  const mutating =
+    command === 'insert_content' ||
+    command === 'replace_blocks' ||
+    command === 'insert_picture' ||
+    (command === 'apply_ops' && (payload as ApplyOpsInput | undefined)?.dryRun !== true)
+  // C02 (G-B) per-request revision verification: a mutating request bound to a
+  // revision the document has moved on from is refused BEFORE anything changes,
+  // so a write based on an old state never lands (the document stays as it is).
+  if (mutating && message.expectedRevision !== undefined && message.expectedRevision !== currentRevision) {
+    throw new Error(
+      `the document has changed since the revision this write was bound to (expected revision ` +
+        `${message.expectedRevision}, current revision ${currentRevision}); read_document again ` +
+        'to bind the current state, then retry',
+    )
+  }
 
   switch (command) {
     case 'insert_content': {
@@ -116,6 +182,7 @@ async function runCommand(
           )
         }
       }
+      const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'insert_content', input: { ...input } },
@@ -123,12 +190,18 @@ async function runCommand(
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
-      return { summary: outcome.summary, mutated: outcome.mutated }
+      return {
+        summary: outcome.summary,
+        mutated: outcome.mutated,
+        ...bound,
+        revisionAfter: revisionOf(tracker, editor),
+      }
     }
 
     case 'replace_blocks': {
       const input = (payload ?? {}) as ReplaceBlocksInput
       if (typeof input.html !== 'string') throw new Error('replace_blocks requires "html"')
+      const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'replace_blocks', input: { ...input } },
@@ -136,7 +209,12 @@ async function runCommand(
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
-      return { summary: outcome.summary, mutated: outcome.mutated }
+      return {
+        summary: outcome.summary,
+        mutated: outcome.mutated,
+        ...bound,
+        revisionAfter: revisionOf(tracker, editor),
+      }
     }
 
     case 'apply_ops': {
@@ -145,6 +223,7 @@ async function runCommand(
       // refuses a block-indexed batch after the user edited the document (the
       // stale-index guard) and supplies numbering ids, so an external batch
       // behaves exactly like the built-in agent's.
+      const bound = input.dryRun === true ? undefined : captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
         {
@@ -156,7 +235,14 @@ async function runCommand(
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       if (input.dryRun !== true) clearAiChangedFlags(editor)
-      return { summary: outcome.summary, output: outcome.output, mutated: outcome.mutated }
+      return {
+        summary: outcome.summary,
+        output: outcome.output,
+        mutated: outcome.mutated,
+        // a dry run reads state, it does not bind a pre-change one
+        ...(bound ?? { revision: currentRevision, selection: selectionOf(editor) }),
+        revisionAfter: revisionOf(tracker, editor),
+      }
     }
 
     case 'insert_picture': {
@@ -164,6 +250,7 @@ async function runCommand(
       // The shared executor validates the url scheme, the block-index range, the
       // size fields and the float spec, and fetches the image exactly like the
       // built-in agent's insert_picture (its stale-index guard applies too).
+      const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'insert_picture', input: { ...input } },
@@ -171,7 +258,12 @@ async function runCommand(
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
-      return { summary: outcome.summary, mutated: outcome.mutated }
+      return {
+        summary: outcome.summary,
+        mutated: outcome.mutated,
+        ...bound,
+        revisionAfter: revisionOf(tracker, editor),
+      }
     }
 
     case 'read_document': {
@@ -181,7 +273,10 @@ async function runCommand(
         numIdsFor(ctx),
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
-      return { text: outcome.output }
+      // G-B: a read reports the state a later write can bind to — the pre-save
+      // content (unsaved edits included, in `text`), the selection range and
+      // the revision.
+      return { text: outcome.output, revision: currentRevision, selection: selectionOf(editor) }
     }
 
     case 'read_blocks': {
@@ -203,7 +298,7 @@ async function runCommand(
         numIdsFor(ctx),
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
-      return { text: outcome.output }
+      return { text: outcome.output, revision: currentRevision }
     }
 
     case 'save_document': {
@@ -266,11 +361,14 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
   if (!desktop?.onMcpCommand || !desktop.reportMcpResult) return () => {}
   let cancelled = false
   let queue: Promise<void> = Promise.resolve()
+  // one tracker per bridge (= per tab's renderer): the revision this document
+  // instance has reached, independent of other tabs and other connections
+  const tracker = createRevisionTracker()
   const unsubscribe = desktop.onMcpCommand((message: McpCommandMessage) => {
     if (!message || typeof message.requestId !== 'string') return
     queue = queue.then(async () => {
       try {
-        const result = await runCommand(deps, message.command, message.payload)
+        const result = await runCommand(deps, tracker, message)
         desktop.reportMcpResult({ requestId: message.requestId, ok: true, result })
       } catch (error) {
         desktop.reportMcpResult({

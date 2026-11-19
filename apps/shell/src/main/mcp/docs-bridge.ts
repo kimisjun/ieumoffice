@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { ipcMain, webContents } from 'electron'
 import type { DocsControl, McpEditorCommandName } from './tools/document-tools'
+import { isBindingHandle, targetBindings, type TargetBindingRegistry } from './tools/open-documents-tools'
 
 /**
  * Shell-main half of the MCP → docs-editor bridge.
@@ -144,9 +145,17 @@ export interface DocsBridgeDeps {
   authorizeSave: (wcId: number, filePath: string) => void
   /** close a blank tab whose session never became ready, so a failed create_session leaves no orphan */
   abandonBlankTab?: (wcId: number) => void
+  /**
+   * C02 (G-A/G-B): the target-binding registry for `bnd:` document handles
+   * (the shared one by default). A write whose payload names a binding handle
+   * is dispatched with the revision its holder observed and refused when the
+   * binding is released or expired — before anything reaches the renderer.
+   */
+  bindings?: TargetBindingRegistry
 }
 
 export function createDocsControl(deps: DocsBridgeDeps): DocsControl {
+  const bindings = deps.bindings ?? targetBindings
   const runCommand = async (
     wcId: number,
     command: McpEditorCommandName,
@@ -164,6 +173,15 @@ export function createDocsControl(deps: DocsBridgeDeps): DocsControl {
       }
       deps.authorizeSave(wcId, target)
     }
+    // C02 (G-A/G-B): a command whose payload names a target binding carries
+    // the revision its holder observed, and is refused here when the binding is
+    // released or expired — before anything reaches the renderer.
+    const named = (payload ?? {}) as { document?: unknown }
+    const handle =
+      typeof named.document === 'string' && isBindingHandle(named.document)
+        ? named.document
+        : undefined
+    const expectedRevision = handle ? bindings.check(handle).revision : undefined
     const requestId = `mcp-${++requestSeq}`
     const result = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -172,8 +190,19 @@ export function createDocsControl(deps: DocsBridgeDeps): DocsControl {
       }, COMMAND_TIMEOUT_MS)
       pending.set(requestId, { wcId, resolve, reject, timer })
     })
-    wc.send('docs:mcp-command', { requestId, command, payload })
-    return result
+    wc.send('docs:mcp-command', {
+      requestId,
+      command,
+      payload,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    })
+    const resolved = await result
+    // the holder has now seen whatever revision this write left the document at
+    if (handle && expectedRevision !== undefined) {
+      const after = (resolved as { revisionAfter?: unknown } | null)?.revisionAfter
+      if (typeof after === 'number') bindings.observe(handle, after)
+    }
+    return resolved
   }
 
   return {
