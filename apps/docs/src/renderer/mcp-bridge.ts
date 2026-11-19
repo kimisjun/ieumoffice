@@ -1,7 +1,9 @@
 import type { Editor } from '@tiptap/react'
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { BLANK_BULLET_NUM_ID, BLANK_ORDERED_NUM_ID } from '@genoffice/docx-engine'
-import type { McpCommandMessage } from '../shared/ipc'
+import type { McpCommandMessage, McpCommandResult, McpRunState, McpRunSummary } from '../shared/ipc'
 import { executeTool, markDocSeen } from './ai/tools'
+import { captureRollbackSnapshot } from './ai/rollback-snapshot'
 import { findNumId, type NumIds } from './ai/protocol'
 import { save, type FileActionContext } from './file-actions'
 
@@ -16,11 +18,181 @@ import { save, type FileActionContext } from './file-actions'
  *
  * The executors are the built-in agent's own (`executeTool`), so external edits
  * inherit the same parsing, atomicity, formatting rules and stale-index guard.
+ *
+ * C03: every request is attributed to its work unit (run), document and calling
+ * party. A client that conveys work start/end groups its calls under one run id;
+ * a client that cannot gets one work per call (an atomic batch is one work, and
+ * separate calls are never guess-grouped). Reads and dry-runs record no change
+ * and register no rollback snapshot — that happens once, before the work's
+ * first real change, through the existing snapshot function.
  */
 
 export interface McpBridgeDeps {
   /** live file-action context (refreshed every render by App) */
   getCtx: () => FileActionContext
+  /**
+   * C03: the document identity recorded in work receipts. Defaults to the
+   * context document's file path (one bridge serves one document).
+   */
+  documentId?: () => string
+  /**
+   * C03: called whenever a work receipt is created or moves state — the seam a
+   * document-owned log (C04) binds to. The receipt object is live; its
+   * `snapshot` is the work's single rollback point once registered.
+   */
+  onRun?: (receipt: ExternalRunReceipt) => void
+}
+
+/** C03: one external work unit's record — what its results are attributed to */
+export interface ExternalRunReceipt {
+  /** work unit id (client-conveyed, or `call:<requestId>` for a single-call work) */
+  runId: string
+  /** the calling party — the client connection the work arrived on */
+  connectionId: string
+  /** the document the work is bound to */
+  documentId: string
+  /** every tool request that formed this work (its request trail) */
+  requestIds: string[]
+  state: McpRunState
+  /** real changes that landed (one per mutating call; reads/dry-runs never count) */
+  changes: number
+  /** requests of this work that failed */
+  failures: number
+  /** the existing rollback snapshot registered once before the first real change */
+  snapshot: ProseMirrorNode | null
+}
+
+function runSummary(receipt: ExternalRunReceipt): McpRunSummary {
+  return {
+    runId: receipt.runId,
+    connectionId: receipt.connectionId,
+    documentId: receipt.documentId,
+    state: receipt.state,
+    changes: receipt.changes,
+  }
+}
+
+interface RunRecord {
+  receipt: ExternalRunReceipt
+  /** a general client's single-call work: closes when its call ends */
+  auto: boolean
+  closed: boolean
+}
+
+interface RunBegin {
+  record: RunRecord | null
+  /** set when the named work already finished: the request is refused */
+  refused?: string
+}
+
+interface RunRecorder {
+  begin(message: McpCommandMessage, mutating: boolean): RunBegin
+  /** a real change landed on this work */
+  land(record: RunRecord): void
+  /** a request of this work failed (a change may still have landed) */
+  fail(record: RunRecord, landed: boolean): void
+  closeByOutcome(record: RunRecord, ok: boolean): void
+  cancel(record: RunRecord): void
+  /** bridge teardown: abandon every open work */
+  cancelOpen(): void
+}
+
+function createRunRecorder(options: {
+  documentId: () => string
+  onRun?: (receipt: ExternalRunReceipt) => void
+}): RunRecorder {
+  const records = new Map<string, RunRecord>()
+  const keyOf = (connectionId: string, runId: string): string => `${connectionId}\u0000${runId}`
+  const emit = (receipt: ExternalRunReceipt): void => {
+    options.onRun?.(receipt)
+  }
+  const fresh = (message: McpCommandMessage, runId: string, auto: boolean): RunRecord => {
+    const receipt: ExternalRunReceipt = {
+      runId,
+      connectionId: typeof message.connectionId === 'string' ? message.connectionId : 'anonymous',
+      documentId: options.documentId(),
+      requestIds: [],
+      state: 'started',
+      changes: 0,
+      failures: 0,
+      snapshot: null,
+    }
+    const record: RunRecord = { receipt, auto, closed: false }
+    records.set(keyOf(receipt.connectionId, runId), record)
+    emit(receipt)
+    return record
+  }
+  return {
+    begin(message, mutating) {
+      const runId =
+        typeof message.runId === 'string' && message.runId.length > 0 ? message.runId : null
+      if (runId === null) {
+        // general client: one atomic call is one work — and a read or dry-run
+        // is not work at all (no change card can come from one)
+        if (!mutating) return { record: null }
+        return { record: fresh(message, `call:${message.requestId}`, true) }
+      }
+      const existing = records.get(keyOf(connectionOf(message), runId))
+      if (existing) {
+        if (existing.closed) {
+          // a finished work takes no more requests: never silently merge two
+          // works under one id (work attribution must not mix)
+          return {
+            record: existing,
+            refused:
+              `the work "${runId}" is already finished (state "${existing.receipt.state}"); ` +
+              'start a new work id for further requests',
+          }
+        }
+        return { record: existing }
+      }
+      return { record: fresh(message, runId, false) }
+    },
+    land(record) {
+      if (record.closed) return
+      record.receipt.changes += 1
+      record.receipt.state = 'changed'
+      emit(record.receipt)
+    },
+    fail(record, landed) {
+      if (record.closed) return
+      record.receipt.failures += 1
+      if (landed) {
+        record.receipt.changes += 1
+        record.receipt.state = 'changed'
+      }
+      emit(record.receipt)
+    },
+    closeByOutcome(record, ok) {
+      if (record.closed) return
+      record.closed = true
+      record.receipt.state = ok
+        ? 'completed'
+        : record.receipt.changes > 0
+          ? 'partially-applied'
+          : 'failed'
+      emit(record.receipt)
+    },
+    cancel(record) {
+      if (record.closed) return
+      record.closed = true
+      record.receipt.state = 'cancelled'
+      emit(record.receipt)
+    },
+    cancelOpen() {
+      for (const record of records.values()) {
+        if (!record.closed) {
+          record.closed = true
+          record.receipt.state = 'cancelled'
+          emit(record.receipt)
+        }
+      }
+    },
+  }
+}
+
+function connectionOf(message: McpCommandMessage): string {
+  return typeof message.connectionId === 'string' ? message.connectionId : 'anonymous'
 }
 
 function numIdsFor(ctx: FileActionContext): NumIds {
@@ -127,6 +299,17 @@ function captureBinding(
 }
 
 /**
+ * C03: the work's rollback point, registered through the existing snapshot
+ * function exactly once — before the first real change. Every later call of the
+ * same work reuses it (a second capture would move the rollback point past the
+ * work's own first edit).
+ */
+function registerRunSnapshot(receipt: ExternalRunReceipt | null, editor: Editor): void {
+  if (!receipt || receipt.snapshot) return
+  receipt.snapshot = captureRollbackSnapshot(editor)
+}
+
+/**
  * The executors are shared with the in-app agent, whose tool set includes
  * `get_document_context`. That name does not exist on the MCP surface, where the
  * same readout is `read_document` — so hinting at it would send an external
@@ -136,21 +319,28 @@ function mcpErrorText(output: string): string {
   return output.replaceAll('get_document_context', 'read_document')
 }
 
-async function runCommand(
+/** C03: whether this request intends a real document change */
+function isMutatingCommand(command: McpCommandMessage['command'], payload: unknown): boolean {
+  return (
+    command === 'insert_content' ||
+    command === 'replace_blocks' ||
+    command === 'insert_picture' ||
+    (command === 'apply_ops' && (payload as ApplyOpsInput | undefined)?.dryRun !== true)
+  )
+}
+
+async function executeRun(
   deps: McpBridgeDeps,
   tracker: RevisionTracker,
   message: Pick<McpCommandMessage, 'command' | 'payload' | 'expectedRevision'>,
+  receipt: ExternalRunReceipt | null,
 ): Promise<unknown> {
   const { command, payload } = message
   const ctx = deps.getCtx()
   const editor = ctx.editor
   if (!editor || !ctx.doc) throw new Error('the document is not ready')
   const currentRevision = revisionOf(tracker, editor)
-  const mutating =
-    command === 'insert_content' ||
-    command === 'replace_blocks' ||
-    command === 'insert_picture' ||
-    (command === 'apply_ops' && (payload as ApplyOpsInput | undefined)?.dryRun !== true)
+  const mutating = isMutatingCommand(command, payload)
   // C02 (G-B) per-request revision verification: a mutating request bound to a
   // revision the document has moved on from is refused BEFORE anything changes,
   // so a write based on an old state never lands (the document stays as it is).
@@ -182,6 +372,7 @@ async function runCommand(
           )
         }
       }
+      registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
@@ -201,6 +392,7 @@ async function runCommand(
     case 'replace_blocks': {
       const input = (payload ?? {}) as ReplaceBlocksInput
       if (typeof input.html !== 'string') throw new Error('replace_blocks requires "html"')
+      registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
@@ -223,6 +415,7 @@ async function runCommand(
       // refuses a block-indexed batch after the user edited the document (the
       // stale-index guard) and supplies numbering ids, so an external batch
       // behaves exactly like the built-in agent's.
+      if (input.dryRun !== true) registerRunSnapshot(receipt, editor)
       const bound = input.dryRun === true ? undefined : captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
@@ -250,6 +443,7 @@ async function runCommand(
       // The shared executor validates the url scheme, the block-index range, the
       // size fields and the float spec, and fetches the image exactly like the
       // built-in agent's insert_picture (its stale-index guard applies too).
+      registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
       const outcome = await executeTool(
         editor,
@@ -324,6 +518,85 @@ async function runCommand(
 }
 
 /**
+ * C03: one request's whole life — join (or open) its work, run the command,
+ * then move the work's lifetime according to what happened. Every outcome,
+ * success or failure, carries the run summary so callers see what their edit is
+ * attributed to.
+ */
+async function runCommand(
+  deps: McpBridgeDeps,
+  tracker: RevisionTracker,
+  recorder: RunRecorder,
+  message: McpCommandMessage,
+): Promise<McpCommandResult> {
+  const requestId = message.requestId
+  const mutating = isMutatingCommand(message.command, message.payload)
+  const ctx = deps.getCtx()
+  const editor = ctx.editor
+  const revisionBefore = editor && ctx.doc ? revisionOf(tracker, editor) : null
+  const begun = recorder.begin(message, mutating)
+  const record = begun.record
+  const receipt = record?.receipt ?? null
+  if (begun.refused !== undefined) {
+    return {
+      requestId,
+      ok: false,
+      error: begun.refused,
+      ...(receipt ? { run: runSummary(receipt) } : {}),
+    }
+  }
+  if (receipt) receipt.requestIds.push(requestId)
+  try {
+    if (message.runEnd === 'cancel' && record) {
+      // a cancel marker executes nothing: cancelling a work must never be able
+      // to change the document it is abandoning
+      recorder.cancel(record)
+      return {
+        requestId,
+        ok: true,
+        result: { cancelled: true, run: runSummary(receipt!) },
+        run: runSummary(receipt!),
+      }
+    }
+    const result = await executeRun(deps, tracker, message, receipt)
+    if (record) {
+      // a real change landed only when the executor says so — reads, dry-runs
+      // and no-op batches stay at zero changes
+      if (mutating && (result as { mutated?: boolean }).mutated === true) recorder.land(record)
+      if (message.runEnd === 'complete') recorder.closeByOutcome(record, true)
+      if (record.auto) recorder.closeByOutcome(record, true)
+    }
+    return {
+      requestId,
+      ok: true,
+      result: receipt
+        ? { ...(result as Record<string, unknown>), run: runSummary(receipt) }
+        : result,
+      ...(receipt ? { run: runSummary(receipt) } : {}),
+    }
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    if (record) {
+      // an errored call can still have changed the document (a partially
+      // applied batch): the revision moving on is the evidence
+      const landed =
+        mutating &&
+        revisionBefore !== null &&
+        revisionOf(tracker, editor as Editor) !== revisionBefore
+      recorder.fail(record, landed)
+      if (message.runEnd === 'complete') recorder.closeByOutcome(record, false)
+      if (record.auto) recorder.closeByOutcome(record, false)
+    }
+    return {
+      requestId,
+      ok: false,
+      error: text,
+      ...(receipt ? { run: runSummary(receipt) } : {}),
+    }
+  }
+}
+
+/**
  * A fresh tab boots asynchronously (`newFile()` calls setContent, then setDoc),
  * so a command that lands before `doc` exists would be wiped by that blank
  * reset. Wait for the loaded document before announcing readiness.
@@ -364,19 +637,32 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
   // one tracker per bridge (= per tab's renderer): the revision this document
   // instance has reached, independent of other tabs and other connections
   const tracker = createRevisionTracker()
+  // C03: one work ledger per bridge — per document
+  const recorder = createRunRecorder({
+    documentId:
+      deps.documentId ??
+      (() => {
+        const doc = deps.getCtx().doc
+        return doc?.filePath ?? doc?.fileName ?? 'untitled'
+      }),
+    ...(deps.onRun ? { onRun: deps.onRun } : {}),
+  })
   const unsubscribe = desktop.onMcpCommand((message: McpCommandMessage) => {
     if (!message || typeof message.requestId !== 'string') return
     queue = queue.then(async () => {
+      // runCommand reports its own failures with run attribution; this is the
+      // last-resort net so an unexpected throw still answers the request
+      let result: McpCommandResult
       try {
-        const result = await runCommand(deps, tracker, message)
-        desktop.reportMcpResult({ requestId: message.requestId, ok: true, result })
+        result = await runCommand(deps, tracker, recorder, message)
       } catch (error) {
-        desktop.reportMcpResult({
+        result = {
           requestId: message.requestId,
           ok: false,
           error: error instanceof Error ? error.message : String(error),
-        })
+        }
       }
+      desktop.reportMcpResult(result)
     })
   })
   // Let the shell know this tab can accept commands (device for targeted routing).
@@ -387,6 +673,8 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
   )
   return () => {
     cancelled = true
+    // C03: the document is going away — no open work survives its document
+    recorder.cancelOpen()
     unsubscribe()
   }
 }

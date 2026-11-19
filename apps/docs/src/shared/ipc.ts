@@ -336,6 +336,36 @@ export type McpEditorCommand =
   | 'read_blocks'
   | 'save_document'
 
+/**
+ * C03: the lifetime of one external work unit (run).
+ * - `started`: open, before any real change (refused writes stay here)
+ * - `changed`: at least one real change landed
+ * - `completed`: closed by `runEnd: 'complete'` with the closing request ok
+ * - `failed`: closed with a failure and no change landed
+ * - `partially-applied`: closed with a failure after changes had landed
+ * - `cancelled`: abandoned (`runEnd: 'cancel'` or the bridge going away)
+ */
+export type McpRunState =
+  | 'started'
+  | 'changed'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'partially-applied'
+
+/** C03: how one request is attributed to its work, document and calling party */
+export interface McpRunSummary {
+  /** the work unit id (client-conveyed, or `call:<requestId>` for a single-call work) */
+  runId: string
+  /** the calling party — the client connection the request arrived on */
+  connectionId: string
+  /** the target document the work is bound to */
+  documentId: string
+  state: McpRunState
+  /** real changes that landed in this work (reads/dry-runs never count) */
+  changes: number
+}
+
 export interface McpCommandMessage {
   requestId: string
   command: McpEditorCommand
@@ -349,6 +379,29 @@ export interface McpCommandMessage {
    * callers that carry no binding.
    */
   expectedRevision?: number
+  /**
+   * C03: the external work unit this request belongs to. A client that can
+   * convey work start/end groups its calls under one id — the first request
+   * carrying it opens the work and later ones continue the same work. A
+   * request without one is its own work unit: an atomic batch call
+   * (`apply_ops`) is one work, and separate calls are never guess-grouped.
+   * A finished work id is refused, never quietly reopened.
+   */
+  runId?: string
+  /**
+   * C03: how this request closes its work unit. `complete` runs the request and
+   * then closes the work by the outcome (completed / failed /
+   * partially-applied). `cancel` is a pure cancel marker: the request is NOT
+   * executed (a cancel can never mutate) and the work closes as `cancelled`.
+   * Ignored without `runId`.
+   */
+  runEnd?: 'complete' | 'cancel'
+  /**
+   * C03: the calling party — the client connection this request arrived on
+   * (one MCP session is one connection). A message without it is attributed to
+   * `anonymous` and never merges with named connections.
+   */
+  connectionId?: string
 }
 
 export interface McpCommandResult {
@@ -356,6 +409,8 @@ export interface McpCommandResult {
   ok: boolean
   result?: unknown
   error?: string
+  /** C03: work attribution, reported on success and failure alike */
+  run?: McpRunSummary
 }
 
 export interface McpSaveResult {

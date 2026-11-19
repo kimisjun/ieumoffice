@@ -25,8 +25,28 @@ export interface McpToolDefinition {
   description: string
   /** zod raw shape, as the SDK expects (not a z.object()) */
   inputSchema?: ZodRawShape
-  /** return value is serialized as JSON text; a thrown error becomes isError */
-  handler: (args: Record<string, unknown>) => Promise<unknown> | unknown
+  /**
+   * return value is serialized as JSON text; a thrown error becomes isError.
+   * `call` carries this request's connection identity (C03); handlers that do
+   * not need it may ignore it. It is absent only when a tool is invoked
+   * directly outside this server (the agent-session relay wraps tools itself).
+   */
+  handler: (args: Record<string, unknown>, call?: McpToolCallContext) => Promise<unknown> | unknown
+}
+
+/**
+ * C03: the calling party — one MCP client connection. A session server gets one
+ * identity at connect time and it stays stable for the connection's life, so
+ * every request a tool sees can be attributed to who sent it.
+ */
+export interface McpConnectionInfo {
+  connectionId: string
+}
+
+/** C03: per-request identity — the connection plus a per-call id */
+export interface McpToolCallContext extends McpConnectionInfo {
+  /** counts up within the connection; distinct per tool call */
+  callId: number
 }
 
 export interface McpServerOptions {
@@ -37,16 +57,18 @@ export interface McpServerOptions {
    * Build a fresh tool set per client session instead of sharing `tools`.
    * Tools that hold session state (the visible-editing session host) pass this
    * so two connected clients never fight over one active session. Read the
-   * current settings inside the factory: it runs at connect time.
+   * current settings inside the factory: it runs at connect time. Receives the
+   * connection identity (C03); factories that do not need it may ignore it.
    */
-  toolsFactory?: () => McpToolDefinition[]
+  toolsFactory?: (connection: McpConnectionInfo) => McpToolDefinition[]
   /**
    * Build the whole MCP server per client session instead of registering tool
    * definitions: for a server whose tools carry JSON schemas as they came and
    * whose list is read at each request (an agent session's relay of a person's
-   * MCP server). Takes precedence over `tools` and `toolsFactory`.
+   * MCP server). Takes precedence over `tools` and `toolsFactory`. Receives the
+   * connection identity (C03).
    */
-  serverFactory?: () => McpSessionServer
+  serverFactory?: (connection: McpConnectionInfo) => McpSessionServer
   logger?: (message: string) => void
   /** reported to clients in the initialize handshake; defaults to the app version when wired */
   version?: string
@@ -72,8 +94,8 @@ const MAX_BODY_BYTES = 32 * 1024 * 1024
 
 export class McpServerService {
   private readonly tools: McpToolDefinition[]
-  private readonly toolsFactory?: () => McpToolDefinition[]
-  private readonly serverFactory?: () => McpSessionServer
+  private readonly toolsFactory?: (connection: McpConnectionInfo) => McpToolDefinition[]
+  private readonly serverFactory?: (connection: McpConnectionInfo) => McpSessionServer
   private readonly logger: (message: string) => void
   private readonly version: string
   private readonly maxListenAttempts: number
@@ -121,11 +143,16 @@ export class McpServerService {
   // ── tool registration ─────────────────────────────────────────────────────
 
   private createSessionServer(): McpSessionServer {
-    if (this.serverFactory) return this.serverFactory()
+    // C03: one connection identity per client session — the calling party that
+    // every tool call from this connection is attributed to
+    const connection: McpConnectionInfo = { connectionId: `conn-${randomUUID()}` }
+    if (this.serverFactory) return this.serverFactory(connection)
     const server = new McpServer({ name: PRODUCT_NAME, version: this.version })
     // a factory gives each connected client its own tool instances (session
     // state lives in their closures); otherwise the fixed set is shared
-    const tools = this.toolsFactory ? this.toolsFactory() : this.tools
+    const tools = this.toolsFactory ? this.toolsFactory(connection) : this.tools
+    // C03: per-call identity on top of the connection identity
+    let callSeq = 0
     for (const tool of tools) {
       server.registerTool(
         tool.name,
@@ -135,8 +162,9 @@ export class McpServerService {
         },
         (async (args: Record<string, unknown>) => {
           const started = Date.now()
+          const call: McpToolCallContext = { ...connection, callId: ++callSeq }
           try {
-            const result = await tool.handler(args ?? {})
+            const result = await tool.handler(args ?? {}, call)
             this.logger(`[mcp] tool ${tool.name} ok (${Date.now() - started}ms)`)
             return { content: [{ type: 'text' as const, text: stringifyResult(result) }] }
           } catch (error) {
