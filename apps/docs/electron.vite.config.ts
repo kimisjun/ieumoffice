@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import { COLLABORATION_BUILD_INPUT_MODULE_ID } from '../../packages/cli/src/mcp/collaboration-build-boundary'
 
 // Resolve workspace packages from this checkout's sources: in a git worktree
 // node_modules is a symlink into the main checkout, so bare specifiers would
@@ -18,6 +19,26 @@ const localAlias = {
   '@genoffice/odt-engine': resolve(__dirname, '../../packages/odt-engine/src/index.ts'),
   '@genoffice/docx2hwp': resolve(__dirname, '../../packages/docx2hwp/src/index.ts'),
 }
+
+// C01 build-input seam (SPEC r7 지적 1·3): the ONLY wiring of test-only
+// collaboration capability definitions into the real renderer bundle. When
+// the BUILD-TIME input GENOFFICE_COLLABORATION_FIXTURE_WIRING names an
+// approved wiring module, the shared boundary's `collaboration-build-input`
+// seam resolves to it — so the definitions are bundled into the sandboxed
+// renderer (no runtime env, no require) with the Electron isolation settings
+// untouched and no product-source edit per build. Without the input the seam
+// resolves to the empty stub and the fixture is never bundled. Standard
+// builds ignore any inherited runtime environment variable because the
+// product runtime never reads one.
+const collaborationWiring = (process.env.GENOFFICE_COLLABORATION_FIXTURE_WIRING ?? '').trim()
+const collaborationAlias = collaborationWiring
+  ? [
+      {
+        find: new RegExp(`^.*[./]${COLLABORATION_BUILD_INPUT_MODULE_ID}$`),
+        replacement: resolve(collaborationWiring),
+      },
+    ]
+  : []
 
 export default defineConfig({
   // Main and preload use only electron + node builtins; bundle everything so
@@ -52,7 +73,7 @@ export default defineConfig({
   },
   renderer: {
     plugins: [react()],
-    resolve: { alias: localAlias },
+    resolve: { alias: [...collaborationAlias, ...Object.entries(localAlias).map(([find, replacement]) => ({ find, replacement }))] },
     server: {
       // Overridable so multiple genoffice dev instances can coexist (default 5173).
       port: Number(process.env.DOCS_DEV_PORT) || 5173,

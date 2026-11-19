@@ -903,11 +903,22 @@ export async function applyDocOps(
         pageSetup,
         extras,
         notes,
+        undefined,
+        // the trusted target-format context (USER DECISION 2026-11-19, "1번"):
+        // `doc.odt` is this entry's own signal for the document it opened —
+        // declared here so the shared capability policy judges the real format
+        // (a docx-only capability must never edit a headless ODT document)
+        { surface: 'cli-mcp', format: doc.odt ? 'odt' : 'docx' },
       )
       // the in-app executor reports a target that matched nothing as a soft result; for a
-      // scripted batch that is a wrong index, so the op counts as rejected
+      // scripted batch that is a wrong index, so the op counts as rejected.
+      // SPEC r7 지적 5: that text heuristic (/^No matching blocks/i) is the
+      // preserved rule for EXISTING catalog ops only. A common capability
+      // result carries its structured verdict in `isError` — display text must
+      // never flip a capability success into a refusal here (a refused batch
+      // skips the atomic save), so capability results are judged structurally.
       outcome =
-        exec.isError || /^No matching blocks/i.test(exec.output)
+        exec.isError || (!exec.capabilityResult && /^No matching blocks/i.test(exec.output))
           ? { error: exec.output }
           : { output: exec.output }
     }

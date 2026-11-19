@@ -13,6 +13,7 @@ import { MIND_MAP_LIMITS, MIND_MAP_TOOL, parseMindMapTree } from '@genoffice/age
 import { undoDoubledEscapes } from '@genoffice/agent-core/doubled-escapes'
 import { executeOps, opNames } from './ops'
 import { odtGuardRefusalText, odtToolRefusal, startOdtToolCall } from './odt-tools'
+import { isOdtSession } from '../odt-gate'
 import { clipExcerpt, repliesOf, resolveCommentAnchor } from './comment-ops'
 import { redactTextBetween } from './redact-view'
 import {
@@ -749,6 +750,16 @@ export interface ToolExecution {
   summary: string
   /** UI-only side channel (never enters the LLM context) */
   display?: ToolDisplay
+  /**
+   * SPEC r7 지적 5: stamped on every result of the common capability entries.
+   * Capability success/refusal is judged STRUCTURALLY (`isError`), never by
+   * display text — a capability whose user-facing summary happens to start
+   * with a catalog no-match phrase is still a success. Callers that re-derive
+   * an execution verdict from `output` (the CLI batch adapter in
+   * packages/cli/src/formats/docx.ts) must consult this marker and leave the
+   * text heuristic to catalog results only.
+   */
+  capabilityResult?: boolean
 }
 
 const fail = (summary: string, output: string): ToolExecution => ({
@@ -1357,6 +1368,9 @@ export function executeTool(
   extras?: AiDocExtras,
   notes?: AiNotesAccess,
   attachments?: AiAttachmentAccess,
+  /** the caller's surface + target document info for the shared capability policy;
+   *  omitted callers are classified by their existing call contract (see capabilityContextOfCall) */
+  capabilityContext?: CapabilityCallContext,
 ): ToolExecution | Promise<ToolExecution> {
   // an ODT document: switched-off features are refused, and so are edits the
   // editor guard turned away (protected cells, locked placeholders)
@@ -1377,6 +1391,7 @@ export function executeTool(
     extras,
     notes,
     attachments,
+    capabilityContext,
   )
   const settleOdt = (exec: ToolExecution): ToolExecution => {
     const refused = odtGuardRefusalText()
@@ -1399,6 +1414,7 @@ function executeToolUnguarded(
   extras?: AiDocExtras,
   notes?: AiNotesAccess,
   attachments?: AiAttachmentAccess,
+  capabilityContext?: CapabilityCallContext,
 ): ToolExecution | Promise<ToolExecution> {
   const scope = frozen && frozen.doc === editor.state.doc ? frozen.scope : null
   const staleSummary = staleSummaryOf(call)
@@ -1428,9 +1444,632 @@ function executeToolUnguarded(
     return writeDocument(editor, call, numIds, track, signal, writer)
   if (call.name === 'set_watermark' && typeof call.input.image === 'string')
     return setPictureWatermark(call, signal, extras)
+  // C01 common capability contract: a registered collaboration capability runs
+  // through one shared handler no matter which surface called (built-in tool,
+  // app-MCP apply_ops batch, CLI docs apply). The run is a real editor
+  // transaction, so `mutated` + settle feed the common work log / change card /
+  // revert pipeline like any in-app edit. Both entries apply the same common
+  // policy (call surface, document format, live/headless support, caller
+  // permission) the lists derive from — a hidden capability is also refused.
+  const capabilityCtx = capabilityContext ?? capabilityContextOfCall(call)
+  // SPEC r7 지적 5: every result leaving a capability entry is stamped as a
+  // capability result, so downstream verdicts are structural (`isError`) and
+  // never re-derived from display text.
+  const stampCapability = (exec: ToolExecution): ToolExecution => ({ ...exec, capabilityResult: true })
+  if (isCollaborationCapabilityOp(call.name)) {
+    const stale = collaborationStaleRefusal(editor, call)
+    if (stale) return stampCapability(stale)
+    return runCollaborationCapabilityTool(editor, call, capabilityCtx).then(settle).then(stampCapability)
+  }
+  if (
+    call.name === 'apply_ops' &&
+    Array.isArray(call.input.ops) &&
+    (call.input.ops as unknown[]).some((op) => isCollaborationCapabilityOp((op as { op?: unknown })?.op))
+  ) {
+    const stale = collaborationStaleRefusal(editor, call)
+    if (stale) return stampCapability(stale)
+    return runCollaborationCapabilityBatch(editor, call, numIds, track, scope, extras, capabilityCtx)
+      .then(settle)
+      .then(stampCapability)
+  }
   return settle(
     executeSyncTool(editor, call, numIds, track, scope, comments, hf, pageSetup, extras, notes),
   )
+}
+
+// ---- C01 common capability contract (shared document capabilities) ----
+//
+// ONE definition object (`CollaborationCapabilityDef`) carries the feature
+// identifier, the input format and the support matrix; every surface derives
+// its exposure from it (built-in tool list, external `docs-ops` MCP schema via
+// packages/cli/src/mcp/op-schemas.ts, app-MCP listing via
+// apps/shell/src/main/mcp/tools/document-tools.ts) and every execution path
+// runs the same `run` handler on a real editor transaction. There is no
+// external-only handler and no second schema.
+//
+// Build gate (NEW, proposed by C01 — not a pre-existing flag): the only way
+// test-only definitions enter a build is an explicit
+// `registerCollaborationCapabilities` call from the approved test-only build's
+// wiring. Standard distributable builds never call it (and never bundle the
+// fixture module — see the build-gate tests), so their tool lists and MCP
+// schemas stay exactly as before. Visibility/support gating is applied at
+// exposure: private or unsupported capabilities are never auto-exposed.
+// The approved test-only build's wiring IS a product-supported input now
+// (SPEC r6 지적 1): `ensureCollaborationCapabilityBuildInput` (below) loads the
+// wiring module named by the approved build input and registers it through the
+// single entry — see COLLABORATION_FIXTURE_WIRING_ENV.
+
+/**
+ * SPEC r6 지적 3: the shared document-change detection rule for common
+ * capability calls, applied at BOTH capability entries (the built-in direct
+ * call and the single-op `apply_ops` batch) before any shared-handler
+ * dispatch. The existing index-write protection for catalog tools
+ * (INDEX_WRITE_SUMMARIES, incl. the generic `apply_ops` check in
+ * executeToolUnguarded) is untouched — this rule only makes the common
+ * capability verdict identical at both entries: after a human edit since the
+ * last read, both refuse with the same text and neither reaches the handler
+ * (no new revision system — the existing doc-baseline staleness is the rule).
+ */
+function collaborationStaleRefusal(editor: Editor, call: AgentToolCall): ToolExecution | null {
+  if (!editedExternally(editor)) return null
+  return fail(staleSummaryOf(call)?.() ?? call.name, STALE_DOC_ERROR)
+}
+
+// The contract types, the ONE exposure policy and the build-time seam live in
+// the shared build boundary (SPEC r7 지적 1·2·3): the same modules are bundled
+// into the renderer, the shell main program and the CLI, so every surface
+// derives from one definition object without source-checkout paths or runtime
+// environment variables. Re-exported here so this module stays the type home
+// its importers already use.
+export type {
+  CapabilityCallContext,
+  CapabilityExecutionContext,
+  CapabilitySurface,
+  CollaborationCapabilityDef,
+  CollaborationCapabilityResult,
+  CollaborationCapabilitySupport,
+  CollaborationRunEnv,
+} from '../../../../../packages/cli/src/mcp/collaboration-build-boundary'
+import type {
+  CapabilityCallContext,
+  CapabilityExecutionContext,
+  CapabilitySurface,
+  CollaborationCapabilityDef,
+  CollaborationCapabilityResult,
+  CollaborationRunEnv,
+} from '../../../../../packages/cli/src/mcp/collaboration-build-boundary'
+import {
+  collaborationBuildInputDefs,
+  collaborationCapabilityDefRefusal,
+} from '../../../../../packages/cli/src/mcp/collaboration-build-boundary'
+
+const COLLABORATION_CAPABILITIES = new Map<string, CollaborationCapabilityDef>()
+
+/**
+ * SPEC r6 지적 2: a capability name that already means something on a call
+ * surface would shadow it — external lists keep the catalog entry while app-MCP
+ * and CLI batch execution resolve the name as the capability first and refuse,
+ * so list and execution disagree over one name. The reserved set is everything
+ * the call surfaces already answer to: the built-in tool names (AGENT_TOOLS),
+ * the op catalog (opNames()) and the CLI-only docs ops (wrap/unwrap_content_
+ * control — packages/cli/src/formats/docx.ts CONTENT_CONTROL_OPS; kept in sync
+ * by the CLI regression test "every name in the external docs-ops catalog is
+ * refused as a capability registration name", which fails if a catalog name is
+ * ever registrable). Registration refuses such names outright.
+ */
+const CLI_ONLY_DOCS_OPS = ['wrap_content_control', 'unwrap_content_control'] as const
+
+function reservedCapabilityNameRefusal(name: string): string | null {
+  const reserved = new Set<string>([...AGENT_TOOLS.map((tool) => tool.name), ...opNames(), ...CLI_ONLY_DOCS_OPS])
+  return reserved.has(name)
+    ? `collaboration capability "${name}": the name already belongs to an existing tool or operation (built-in tool, op catalog or CLI-only docs op) and must not shadow it`
+    : null
+}
+
+/** The C01 build-gate input: the only registration entry. Duplicate names are refused. */
+export function registerCollaborationCapabilities(defs: readonly CollaborationCapabilityDef[]): void {
+  for (const def of defs) {
+    if (!def || typeof def.name !== 'string' || !def.name)
+      throw new Error('collaboration capability: name is required')
+    const reservedProblem = reservedCapabilityNameRefusal(def.name)
+    if (reservedProblem) throw new Error(reservedProblem)
+    const schemaProblem = collaborationSchemaRangeRefusal(def.inputSchema)
+    if (schemaProblem)
+      throw new Error(`collaboration capability "${def.name}": ${schemaProblem}`)
+    // reserved transport property (SPEC r4): the CLI docs-ops generator uses
+    // the input property name `op` as the operation discriminator and would
+    // silently rewrite a declared `op` input property — one definition's input
+    // must mean the same thing on every surface, so such a schema can never
+    // register (the divergent listing is impossible by construction)
+    const declaredProps = [
+      ...Object.keys((def.inputSchema.properties ?? {}) as Record<string, unknown>),
+      ...((def.inputSchema.required ?? []) as unknown[]).map(String),
+    ]
+    if (declaredProps.includes('op'))
+      throw new Error(
+        `collaboration capability "${def.name}": input property "op" is reserved for the operation discriminator`,
+      )
+    // a capability that supports no document format could never execute on any
+    // document; it must not register and appear on format-omitting external
+    // lists as a permanently dead entry (SPEC r4)
+    if (!def.support?.formats?.length)
+      throw new Error(
+        `collaboration capability "${def.name}": support.formats must list at least one document format`,
+      )
+    if (COLLABORATION_CAPABILITIES.has(def.name))
+      throw new Error(`collaboration capability already registered: ${def.name}`)
+    COLLABORATION_CAPABILITIES.set(def.name, def)
+  }
+}
+
+/** test hook: the gate is registration-only — after a reset the lists are the standard build's */
+export function resetCollaborationCapabilities(): void {
+  COLLABORATION_CAPABILITIES.clear()
+  seededBuildInput = false
+}
+
+/**
+ * The approved test-only build input (SPEC r6 지적 1, structurally fixed per
+ * SPEC r7 지적 1·2·3): the ONLY way test-only definitions enter a build is the
+ * BUILD-TIME seam (`collaboration-build-input`, see
+ * packages/cli/src/mcp/collaboration-build-boundary.ts). The build wiring
+ * (apps/docs/electron.vite.config.ts) redirects that seam to the approved
+ * wiring module named by the build-time input
+ * `GENOFFICE_COLLABORATION_FIXTURE_WIRING`; a standard build resolves the
+ * empty stub. The product RUNTIME reads no environment variable and loads no
+ * module at runtime: the definitions arrive as a plain static import that the
+ * bundler inlined, which is also why they work inside the real sandboxed
+ * document renderer (no `process`, no `require`). The fixture is never
+ * bundled in standard builds (product sources never reference the fixture
+ * module — the build-gate tests pin that).
+ */
+
+let seededBuildInput = false
+
+/** every catalog lookup goes through here so the build input's definitions are always seeded first */
+function collaborationCatalog(): Map<string, CollaborationCapabilityDef> {
+  if (!seededBuildInput) {
+    seededBuildInput = true
+    registerCollaborationCapabilities(collaborationBuildInputDefs())
+  }
+  return COLLABORATION_CAPABILITIES
+}
+
+/**
+ * The ONE common policy over the registration catalog (the pure policy lives
+ * in the shared build boundary so the shell's `get_app_info` applies the SAME
+ * rule — SPEC r7 지적 2). Every list derivation AND both execution entries
+ * (direct call, apply_ops batch) consult this same function with the caller's
+ * existing permissions and the target document info — hiding a capability from
+ * a surface's list and refusing its execution on that surface are the same
+ * decision, never two rules.
+ */
+export function collaborationCapabilityRefusal(
+  name: string,
+  ctx: CapabilityCallContext,
+): string | null {
+  const def = collaborationCatalog().get(name)
+  if (!def) return `unknown collaboration capability "${name}"`
+  return collaborationCapabilityDefRefusal(def, ctx)
+}
+
+/**
+ * What every execution entry runs before the shared handler: the common policy
+ * first, then the definition's input validation. The input is checked against
+ * the SAME `inputSchema` every list derives from (so a definition change lands
+ * in lists AND validation AND execution together); `validate` carries only the
+ * semantic rules a schema cannot express. A refusal here means no transaction is
+ * ever dispatched.
+ */
+export function collaborationCapabilityCheck(
+  name: string,
+  input: Record<string, unknown>,
+  ctx: CapabilityExecutionContext,
+): string | null {
+  return collaborationCapabilityRefusal(name, ctx) ?? validateCollaborationCapability(name, input)
+}
+
+/**
+ * The common contract's allowed schema range — exactly the keywords the shared
+ * execution gate below enforces. Anything outside this range (nested schemas,
+ * `items`, `format`, `pattern`-style constraints the gate cannot check, …) is
+ * refused at registration, so a constraint can never be advertised on a list
+ * without being enforced at execution. The CLI variant generator
+ * (packages/cli/src/mcp/op-schemas.ts `CONSTRAINT_KEYS`) preserves the
+ * constraint keys of this range verbatim.
+ */
+const SCHEMA_LEVEL_KEYS = ['type', 'properties', 'required', 'description']
+const PROP_LEVEL_KEYS = [
+  'type',
+  'description',
+  'enum',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'minimum',
+  'maximum',
+  'minItems',
+  'maxItems',
+]
+const PROP_TYPES = ['string', 'number', 'boolean', 'array', 'object']
+
+function collaborationSchemaRangeRefusal(schema: Record<string, unknown> | undefined): string | null {
+  if (!schema || typeof schema !== 'object') return 'inputSchema must be an object schema'
+  for (const key of Object.keys(schema)) {
+    if (!SCHEMA_LEVEL_KEYS.includes(key)) return `unsupported schema constraint "${key}"`
+  }
+  if (schema.type !== 'object') return 'inputSchema must declare type "object"'
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>
+  for (const [key, prop] of Object.entries(props)) {
+    if (!prop || typeof prop !== 'object' || Array.isArray(prop))
+      return `inputSchema property "${key}" must be a schema object`
+    for (const kw of Object.keys(prop)) {
+      if (!PROP_LEVEL_KEYS.includes(kw)) return `unsupported schema constraint "${kw}" (property "${key}")`
+    }
+    if (!PROP_TYPES.includes(prop.type as string))
+      return `inputSchema property "${key}" must declare a supported type`
+    if (
+      (typeof prop.minLength === 'number' && (!Number.isInteger(prop.minLength) || prop.minLength < 0)) ||
+      (typeof prop.maxLength === 'number' && (!Number.isInteger(prop.maxLength) || prop.maxLength < 0)) ||
+      (typeof prop.minItems === 'number' && (!Number.isInteger(prop.minItems) || prop.minItems < 0)) ||
+      (typeof prop.maxItems === 'number' && (!Number.isInteger(prop.maxItems) || prop.maxItems < 0))
+    )
+      return `inputSchema property "${key}": length/item constraints must be non-negative integers`
+    if (prop.pattern !== undefined) {
+      if (typeof prop.pattern !== 'string') return `inputSchema property "${key}": pattern must be a string`
+      try {
+        new RegExp(prop.pattern)
+      } catch {
+        return `inputSchema property "${key}": pattern must be a valid regular expression`
+      }
+    }
+    if (
+      (prop.minimum !== undefined && typeof prop.minimum !== 'number') ||
+      (prop.maximum !== undefined && typeof prop.maximum !== 'number')
+    )
+      return `inputSchema property "${key}": minimum/maximum must be numbers`
+    // enum support is primitive values only (SPEC r5 지적 3): JSON Schema enum
+    // equality is structural, while the shared execution gate below compares
+    // membership by value — equal for primitives, but a reference comparison
+    // for objects/arrays would judge a structurally equal value differently
+    // than the advertised schema promises. Rather than listing an equality the
+    // gate cannot enforce, the range narrows enum to values that are
+    // primitives of the declared primitive type; everything else is refused at
+    // registration, so a listed enum is always enforced exactly as advertised.
+    if (prop.enum !== undefined) {
+      if (!['string', 'number', 'boolean'].includes(prop.type as string))
+        return `inputSchema property "${key}": enum is supported only on primitive types (string, number, boolean)`
+      if (!Array.isArray(prop.enum) || prop.enum.length === 0)
+        return `inputSchema property "${key}": enum must be a non-empty array`
+      for (const entry of prop.enum as unknown[]) {
+        if (typeof entry !== (prop.type as string))
+          return `inputSchema property "${key}": enum values must be ${prop.type} primitives`
+      }
+    }
+  }
+  for (const key of (schema.required ?? []) as unknown[]) {
+    if (typeof key !== 'string' || !(key in props)) return 'inputSchema "required" must name declared properties'
+  }
+  return null
+}
+
+/**
+ * Structural input check against the definition's single inputSchema: required
+ * keys, primitive types, enum membership, and every constraint of the allowed
+ * schema range (minLength/maxLength/pattern on strings, minimum/maximum on
+ * numbers, minItems/maxItems on arrays). This is the shared execution gate for
+ * what the schema declares — the lists show this schema and this gate enforces
+ * it, on every surface. An explicit `null` on a declared property is a value of
+ * the wrong type and is refused; only `undefined` means absent.
+ */
+function schemaRefusal(
+  schema: Record<string, unknown> | undefined,
+  input: Record<string, unknown>,
+): string | null {
+  if (!schema || schema.type !== 'object') return null
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>
+  for (const key of (schema.required ?? []) as string[]) {
+    if (input[key] === undefined || input[key] === null) return `missing required input "${key}"`
+  }
+  for (const [key, prop] of Object.entries(props)) {
+    const value = input[key]
+    const expected = prop.type as string | undefined
+    if (value === undefined) continue
+    if (value === null) return `"${key}" must be a ${expected ?? 'value of the declared type'}`
+    const actual = Array.isArray(value) ? 'array' : typeof value
+    if (expected === 'string' && actual !== 'string') return `"${key}" must be a string`
+    if (expected === 'number' && actual !== 'number') return `"${key}" must be a number`
+    if (expected === 'boolean' && actual !== 'boolean') return `"${key}" must be a boolean`
+    if (expected === 'array' && actual !== 'array') return `"${key}" must be an array`
+    if (expected === 'object' && (actual !== 'object' || Array.isArray(value)))
+      return `"${key}" must be an object`
+    // registration narrows `enum` to primitives of the declared type, so
+    // `includes` here IS JSON Schema value equality (SPEC r5 지적 3)
+    if (Array.isArray(prop.enum) && !(prop.enum as unknown[]).includes(value))
+      return `"${key}" must be one of: ${(prop.enum as unknown[]).join(', ')}`
+    if (expected === 'string' && typeof value === 'string') {
+      // JSON Schema counts string lengths in Unicode code points — NOT UTF-16
+      // code units (SPEC r4: one emoji is length 1, not 2)
+      const codePoints = [...value].length
+      if (typeof prop.minLength === 'number' && codePoints < prop.minLength)
+        return `"${key}" must be at least ${prop.minLength} character(s)`
+      if (typeof prop.maxLength === 'number' && codePoints > prop.maxLength)
+        return `"${key}" must be at most ${prop.maxLength} character(s)`
+      if (typeof prop.pattern === 'string' && !new RegExp(prop.pattern).test(value))
+        return `"${key}" must match the pattern ${prop.pattern}`
+    }
+    if (expected === 'number' && typeof value === 'number') {
+      if (typeof prop.minimum === 'number' && value < prop.minimum)
+        return `"${key}" must be at least ${prop.minimum}`
+      if (typeof prop.maximum === 'number' && value > prop.maximum)
+        return `"${key}" must be at most ${prop.maximum}`
+    }
+    if (expected === 'array' && Array.isArray(value)) {
+      if (typeof prop.minItems === 'number' && value.length < prop.minItems)
+        return `"${key}" must have at least ${prop.minItems} item(s)`
+      if (typeof prop.maxItems === 'number' && value.length > prop.maxItems)
+        return `"${key}" must have at most ${prop.maxItems} item(s)`
+    }
+  }
+  return null
+}
+
+/**
+ * Exposure view per surface, derived through the common policy above: a
+ * capability is shown exactly when that surface may also execute it.
+ */
+export function collaborationCapabilities(
+  surface: CapabilitySurface,
+  opts?: { format?: string },
+): CollaborationCapabilityDef[] {
+  return [...collaborationCatalog().values()].filter(
+    (def) => !collaborationCapabilityRefusal(def.name, { surface, format: opts?.format }),
+  )
+}
+
+/**
+ * Approved boundary API (PRODUCT_PLAN §1.6 / A4): the policy-filtered listing
+ * of a surface, as plain exposure data (identifier + input description from the
+ * one definition). External surfaces (app MCP in
+ * apps/shell/src/main/mcp/tools/document-tools.ts) are SUPPLIED with this output
+ * — they never re-implement the exposure rules and never hand-copy the schema.
+ *
+ * External capability list lifecycle: this is a snapshot of the registration
+ * state at the moment it is called, and the two external surfaces refresh it
+ * differently. The CLI-MCP `docs-ops` list is built when the server loads its
+ * tool schemas (server start), so a registration change there needs a server
+ * rebuild AND the connected client's own tool-list refresh or reconnect —
+ * reconnecting alone to the same running server never picks up changes. The
+ * app-MCP list is computed on every `get_app_info` call, so that client only
+ * re-calls `get_app_info` (no rebuild, no reconnect). Agent-side caches are
+ * never auto-refreshed, and nothing promises equal feature quality across
+ * models.
+ */
+export function collaborationCapabilityListings(
+  surface: CapabilitySurface,
+  opts?: { format?: string },
+): Array<Pick<CollaborationCapabilityDef, 'name' | 'description' | 'inputSchema'>> {
+  return collaborationCapabilities(surface, opts).map(({ name, description, inputSchema }) => ({
+    name,
+    description,
+    inputSchema,
+  }))
+}
+
+/**
+ * The call surface from the caller's existing call contract — the identity each
+ * entry already stamps on its calls: the app-MCP bridge sends `id: 'mcp'`
+ * (mcp-bridge.ts), the CLI headless batch sends `id: 'genoffice-<n>'`
+ * (packages/cli/src/formats/docx.ts), and everything else is executeTool's
+ * original caller, the built-in agent. A caller with a different identity must
+ * declare its surface explicitly (the `capabilityContext` seam).
+ *
+ * The target document format is TRUSTED only where the renderer's ODT session
+ * state describes the document actually being edited (built-in and app-MCP
+ * entries run inside that document's renderer). The CLI headless entry opens
+ * documents outside any renderer session and declares its own signal
+ * (`doc.odt` in packages/cli/src/formats/docx.ts) through the
+ * `capabilityContext` seam (USER DECISION 2026-11-19, "1번" — approved wiring).
+ * A caller that does NOT declare a format leaves it UNDECLARED and execution
+ * refuses before editing rather than guessing 'docx' (a guess let a docx-only
+ * capability edit a headless ODT document: PRODUCT_PLAN §1.5 / A4).
+ */
+function capabilityContextOfCall(call: AgentToolCall): CapabilityCallContext {
+  const surface: CapabilitySurface =
+    call.id === 'mcp' ? 'app-mcp' : call.id.startsWith('genoffice-') ? 'cli-mcp' : 'builtin'
+  // headless surface: no renderer session state exists — the format cannot be
+  // derived here and must not be guessed (SPEC r3 지적 1); entries with a
+  // trusted signal pass it explicitly (formats/docx.ts does)
+  if (surface === 'cli-mcp') return { surface }
+  return { surface, format: isOdtSession() ? 'odt' : 'docx' }
+}
+
+/** built-in tool listing derived from the one definition (identifier + input description) */
+export function collaborationCapabilityTools(opts?: { format?: string }): AgentToolDef[] {
+  return collaborationCapabilities('builtin', opts).map((def) => ({
+    name: def.name,
+    description: def.description,
+    inputSchema: def.inputSchema,
+  }))
+}
+
+export function isCollaborationCapabilityOp(name: unknown): boolean {
+  return typeof name === 'string' && collaborationCatalog().has(name)
+}
+
+/**
+ * Shared input validation: the definition's `inputSchema` (the same object the
+ * lists derive from) first, then its `validate` for semantic-only rules.
+ */
+export function validateCollaborationCapability(
+  name: string,
+  input: Record<string, unknown>,
+): string | null {
+  const def = collaborationCatalog().get(name)
+  if (!def) return `unknown op "${name}"`
+  return schemaRefusal(def.inputSchema, input) ?? (def.validate ? def.validate(input) : null)
+}
+
+export async function runCollaborationCapability(
+  name: string,
+  input: Record<string, unknown>,
+  env: CollaborationRunEnv,
+): Promise<CollaborationCapabilityResult> {
+  // the shared handler applies the common policy AND the shared input
+  // validation itself (defense in depth: every future caller of the handler is
+  // covered even without going through an entry — a direct call with invalid
+  // input must be refused before def.run is entered);
+  // execution REQUIRES the target document format
+  if (!env.context?.format) throw new Error('cannot determine the target document format for this capability call')
+  const refusal = collaborationCapabilityRefusal(name, env.context)
+  if (refusal) throw new Error(refusal)
+  const def = collaborationCatalog().get(name)
+  if (!def) throw new Error(`unknown capability: ${name}`)
+  const invalid = validateCollaborationCapability(name, input)
+  if (invalid) throw new Error(invalid)
+  return def.run(input, env)
+}
+
+async function runCollaborationCapabilityTool(
+  editor: Editor,
+  call: AgentToolCall,
+  ctx: CapabilityCallContext,
+): Promise<ToolExecution> {
+  const input = call.input ?? {}
+  // same shared validation + common policy the batch entry and the lists run;
+  // a refusal returns before any editor transaction is dispatched. Exposure
+  // and input refusals come first so their specific texts survive.
+  const refusal = collaborationCapabilityCheck(call.name, input, ctx as CapabilityExecutionContext)
+  if (refusal) return fail(call.name, refusal)
+  // execution REQUIRES the target document format: an entry that cannot
+  // determine it (the undeclared cli-mcp seam) refuses before editing instead
+  // of guessing 'docx' (SPEC r3 지적 1 — a guess let a docx-only capability
+  // edit a headless ODT document, PRODUCT_PLAN §1.5 / A4)
+  if (!ctx.format) return fail(call.name, 'cannot determine the target document format for this capability call')
+  try {
+    const result = await runCollaborationCapability(call.name, input, {
+      editor,
+      context: ctx as CapabilityExecutionContext,
+    })
+    return {
+      output: result.detail ? `${result.summary}\n${result.detail}` : result.summary,
+      mutated: result.mutated !== false,
+      summary: result.summary,
+    }
+  } catch (err) {
+    return fail(call.name, err instanceof Error ? err.message : String(err))
+  }
+}
+
+/**
+ * `apply_ops` batches containing capability ops: validate the whole batch
+ * first (an invalid entry rejects the batch before any change, like the op
+ * registry), then apply in order — registry ops through the existing
+ * executor, capability ops through their shared handler.
+ */
+async function runCollaborationCapabilityBatch(
+  editor: Editor,
+  call: AgentToolCall,
+  numIds: NumIds,
+  track: AiTrack | undefined,
+  scope: SelectionScope | null,
+  extras: AiDocExtras | undefined,
+  ctx: CapabilityCallContext,
+): Promise<ToolExecution> {
+  const summary = t('aiSumApplyCommands')
+  const dryRun = call.input.dryRun === true
+  const rawOps = (Array.isArray(call.input.ops) ? call.input.ops : []) as Record<string, unknown>[]
+  // r3 atomicity: a capability op runs as its own transaction, so a batch that
+  // mixes it with other ops (or carries several capability ops) cannot honor
+  // the batch-atomicity promise and is refused BEFORE any change. A single-op
+  // capability batch is one transaction and runs.
+  if (rawOps.length > 1 && rawOps.some((op) => isCollaborationCapabilityOp(op?.op)))
+    return fail(
+      summary,
+      'this batch mixes collaboration capability ops with other ops, which cannot be applied atomically; send each capability op in its own apply_ops call',
+    )
+  type Segment =
+    | { kind: 'ops'; ops: Record<string, unknown>[] }
+    | { kind: 'cap'; name: string; input: Record<string, unknown> }
+  const segments: Segment[] = []
+  for (const op of rawOps) {
+    const name = typeof op?.op === 'string' ? op.op : ''
+    const last = segments[segments.length - 1]
+    if (isCollaborationCapabilityOp(name)) {
+      // the wire `op` is the TRANSPORT discriminator: it selects the feature
+      // and is not part of the feature input. The shared gate and handler get
+      // the op record WITHOUT it — exactly what the built-in direct call
+      // passes — so one definition is judged identically on every surface
+      // (SPEC r5 지적 2: the surface must never change the verdict).
+      const { op: _transportOp, ...input } = op
+      segments.push({ kind: 'cap', name, input })
+    } else if (last?.kind === 'ops') last.ops.push(op)
+    else segments.push({ kind: 'ops', ops: [op] })
+  }
+  const plan: string[] = []
+  for (const seg of segments) {
+    if (seg.kind === 'ops') {
+      const outcome = executeOps(editor, seg.ops, {
+        numIds,
+        track,
+        selection: scope,
+        dryRun: true,
+        styles: extras?.styles,
+      })
+      if (!outcome.ok) return fail(summary, outcome.error ?? 'op execution failed')
+      plan.push(...(outcome.plan ?? []))
+    } else {
+      // shared validation + common policy for every capability entry up front,
+      // so a refused call rejects the batch before any change
+      const refusal = collaborationCapabilityCheck(seg.name, seg.input, ctx as CapabilityExecutionContext)
+      if (refusal) return fail(summary, refusal)
+      plan.push(`${seg.name}: valid`)
+    }
+  }
+  // execution REQUIRES the target document format: an entry that cannot
+  // determine it (the undeclared cli-mcp seam) refuses before editing instead
+  // of guessing 'docx' (SPEC r3 지적 1, PRODUCT_PLAN §1.5 / A4). Placed after
+  // the whole-batch validation so exposure/input refusals keep their own
+  // texts, and before the dry-run answer so a batch that could not run is
+  // never reported valid.
+  if (!ctx.format) return fail(summary, 'cannot determine the target document format for this capability call')
+  if (dryRun) {
+    return {
+      output: `Dry run: ${plan.length} op(s) valid, nothing applied.\n${plan.join('\n')}`,
+      mutated: false,
+      summary,
+    }
+  }
+  let changed = 0
+  const parts: string[] = []
+  let featureSummary: string | null = null
+  for (const seg of segments) {
+    if (seg.kind === 'ops') {
+      const outcome = executeOps(editor, seg.ops, {
+        numIds,
+        track,
+        selection: scope,
+        styles: extras?.styles,
+      })
+      if (!outcome.ok) return fail(summary, outcome.error ?? 'op execution failed')
+      changed += outcome.results.reduce((sum, r) => sum + r.changed, 0)
+      parts.push(outcome.summary)
+    } else {
+      const result = await runCollaborationCapability(seg.name, seg.input, {
+        editor,
+        context: ctx as CapabilityExecutionContext,
+      })
+      if (result.mutated !== false) changed += 1
+      // SPEC r6 지적 4: the common result's feature summary / detail / changed
+      // survive on this entry too — only the transmission format differs per
+      // surface. A capability batch is always a single capability op (mixed
+      // batches are refused above), so its result IS the batch's feature
+      // result and carries the same summary the direct call returns.
+      parts.push(result.detail ? `${result.summary}\n${result.detail}` : result.summary)
+      if (segments.length === 1) featureSummary = result.summary
+    }
+  }
+  return { output: parts.join('\n'), mutated: changed > 0, summary: featureSummary ?? summary }
 }
 
 async function writeDocument(

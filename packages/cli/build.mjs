@@ -56,6 +56,32 @@ const rawText = {
 }
 
 /**
+ * C01 build-input seam (SPEC r7 지적 1·3): with the BUILD-TIME input
+ * `GENOFFICE_COLLABORATION_FIXTURE_WIRING`, the shared boundary's
+ * `collaboration-build-input` seam (see
+ * src/mcp/collaboration-build-boundary.ts — keep this suffix in sync with its
+ * COLLABORATION_BUILD_INPUT_MODULE_ID) resolves to the approved wiring module,
+ * so the CLI bundle carries the same definitions the renderer and shell
+ * bundles derive from. Without the input the seam stays the empty stub: the
+ * fixture is never bundled, and because the product runtime reads no
+ * environment variable, an inherited `GENOFFICE_COLLABORATION_FIXTURE_WIRING`
+ * at RUNTIME cannot change a built artifact's behavior.
+ */
+const collaborationWiring =
+  typeof process.env.GENOFFICE_COLLABORATION_FIXTURE_WIRING === 'string'
+    ? process.env.GENOFFICE_COLLABORATION_FIXTURE_WIRING.trim()
+    : ''
+const collaborationBuildInput = {
+  name: 'collaboration-build-input',
+  setup(b) {
+    if (!collaborationWiring) return
+    b.onResolve({ filter: /[./]collaboration-build-input$/ }, () => ({
+      path: resolve(collaborationWiring),
+    }))
+  },
+}
+
+/**
  * The bundle runs under ELECTRON_RUN_AS_NODE, where `require('electron')` has
  * no module to resolve to. `electron` is external below, so a top-level import
  * anywhere in the dependency graph (a package barrel that re-exports a preload
@@ -110,7 +136,7 @@ async function bundle() {
       '.svg': 'empty',
       '.png': 'empty',
     },
-    plugins: [rawText],
+    plugins: [collaborationBuildInput, rawText],
   })
   const offenders = findElectronRequires(await readFile(CLI_BUNDLE, 'utf8'))
   if (offenders.length > 0) {

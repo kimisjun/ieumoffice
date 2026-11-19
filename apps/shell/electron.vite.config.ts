@@ -1,6 +1,24 @@
 import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'electron-vite'
+import { COLLABORATION_BUILD_INPUT_MODULE_ID } from '../../packages/cli/src/mcp/collaboration-build-boundary'
+
+// C01 build-input seam (SPEC r7 지적 2·3): the shared boundary's
+// `collaboration-build-input` seam is what the shell bundle's `get_app_info`
+// derives its collaboration capability list from. With the BUILD-TIME input
+// GENOFFICE_COLLABORATION_FIXTURE_WIRING the seam resolves to the approved
+// wiring module (bundled into out/main — reachable from the real shell entry,
+// no source-checkout path); without it the seam stays the empty stub and
+// `get_app_info` keeps its exact previous response shape.
+const collaborationWiring = (process.env.GENOFFICE_COLLABORATION_FIXTURE_WIRING ?? '').trim()
+const collaborationAlias = collaborationWiring
+  ? [
+      {
+        find: new RegExp(`^.*[./]${COLLABORATION_BUILD_INPUT_MODULE_ID}$`),
+        replacement: resolve(collaborationWiring),
+      },
+    ]
+  : []
 
 export default defineConfig({
   // Bundle everything into the shell main (same policy as apps/docs): the
@@ -17,6 +35,7 @@ export default defineConfig({
         process.env.GENOFFICE_GOOGLE_CLIENT_SECRET ?? '',
       ),
     },
+    resolve: { alias: collaborationAlias },
   },
   preload: {
     build: {

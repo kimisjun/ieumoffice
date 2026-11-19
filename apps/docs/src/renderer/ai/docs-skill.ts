@@ -13,6 +13,7 @@ import type { AiDocWriter } from './doc-writer'
 import type { AiPageSetupAccess } from './page-setup'
 import {
   AGENT_TOOLS,
+  collaborationCapabilityTools,
   executeTool,
   markDocSeen,
   type AiCommentsAccess,
@@ -94,7 +95,12 @@ export function createDocsSkill(
       const hidden = mediaToolsOff()
       const tools = hidden.size === 0 ? AGENT_TOOLS : AGENT_TOOLS.filter((t) => !hidden.has(t.name))
       // an ODT document: tools for switched-off features are not offered
-      return odtToolFilter(tools) as AgentToolDef[]
+      const base = odtToolFilter(tools) as AgentToolDef[]
+      // C01: registered collaboration capabilities join the built-in list with
+      // the same identifier and input description the external lists derive —
+      // one definition object, no per-surface copy
+      const caps = collaborationCapabilityTools(isOdtSession() ? { format: 'odt' } : { format: 'docx' })
+      return [...base, ...caps]
     },
     buildContext: () => {
       const editor = getEditor()
@@ -123,6 +129,9 @@ export function createDocsSkill(
         getExtras?.(),
         getNotes?.(),
         getAttachments?.(),
+        // this entry IS the built-in surface: it declares its own permissions to
+        // the shared capability policy (private capabilities are built-in-only)
+        { surface: 'builtin', format: isOdtSession() ? 'odt' : 'docx' },
       ),
   }
 }

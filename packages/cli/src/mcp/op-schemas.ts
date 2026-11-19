@@ -1,5 +1,6 @@
 import { loadCatalog } from '../commands/guide'
 import type { GuideDomain, JsonSchema, OpCatalog, OpEntry } from '../op-catalog'
+import type { CollaborationCapabilityDef } from '../../../../apps/docs/src/renderer/ai/tools'
 
 /**
  * Typed `ops` schemas for the MCP tools, built from the catalog `guide <domain> --json`
@@ -398,13 +399,80 @@ export type TypedKey =
 
 export type TypedSchemas = Record<TypedKey, JsonSchema>
 
-/** Every typed parameter schema the tool table refers to; the catalogs load once per process. */
+/**
+ * C01 shared generator: one collaboration capability definition -> its
+ * `docs-ops` variant, built from the definition's single input schema by the
+ * same compaction rules as the catalog variants. Both the built-in tool list
+ * and this external schema derive from the same object — there is no second
+ * schema and no external-only handler (execution runs through the shared
+ * handler in apps/docs/src/renderer/ai/tools.ts).
+ */
+/** input constraints the execution gate enforces — the advertised schema must keep them after compaction */
+const CONSTRAINT_KEYS = ['minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems', 'pattern'] as const
+
+export function collaborationOpVariant(def: CollaborationCapabilityDef): JsonSchema {
+  const schema = compactSchema((def.inputSchema ?? { type: 'object' }) as JsonSchema)
+  const { op: _op, ...properties } = schema.properties ?? {}
+  const required = (schema.required ?? []).filter((k) => k !== 'op')
+  const out: JsonSchema = {
+    type: 'object',
+    properties: { op: { enum: [def.name] }, ...properties },
+    required: ['op', ...required],
+  }
+  // schema compaction drops constraint keywords, but the shared execution gate
+  // enforces them — so the advertised variant must keep them (one definition's
+  // constraints stay visible and enforced together)
+  const sourceProps =
+    ((def.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties ?? {})
+  for (const [key, prop] of Object.entries(out.properties as Record<string, Record<string, unknown>>)) {
+    const src = sourceProps[key]
+    if (!src || key === 'op') continue
+    for (const c of CONSTRAINT_KEYS) if (src[c] !== undefined) prop[c] = src[c]
+  }
+  if (def.description) out.description = shortDescription(def.description)
+  return out
+}
+
+/**
+ * C01 external exposure of registered collaboration capabilities (cli-mcp
+ * surface). Registration is the build gate (new input): standard distributable
+ * builds register nothing, so this stays empty and the shipped tool schemas are
+ * unchanged. Private or headless-unsupported capabilities never appear here —
+ * the same common policy that governs execution refusal.
+ */
+export async function collaborationOpVariants(): Promise<JsonSchema[]> {
+  const tools = await import('../../../../apps/docs/src/renderer/ai/tools')
+  return tools.collaborationCapabilities('cli-mcp').map(collaborationOpVariant)
+}
+
+function withExtraOpVariants(schema: JsonSchema, extra: JsonSchema[]): JsonSchema {
+  if (!extra.length) return schema
+  const items = schema.items ?? { type: 'object' }
+  return { ...schema, items: { ...items, anyOf: [...(items.anyOf ?? []), ...extra] } }
+}
+
+/**
+ * Every typed parameter schema the tool table refers to; the catalogs load once per process.
+ *
+ * External capability list lifecycle (PRODUCT_PLAN §1.6 / A4), split by side.
+ * The `docs-ops` capability variants are derived ONCE per server process (at
+ * schema load; the MCP server caches this). A registration change or new app
+ * version is visible to clients only after a SERVER-SIDE rebuild (process
+ * restart with the new build) — reconnecting alone to the same running server
+ * never changes the served list. After such a rebuild, the client's own cached
+ * copy additionally needs a tool-list refresh or a reconnect. Agent-side caches
+ * are never auto-refreshed, and nothing promises equal feature quality across
+ * models. (The app-MCP `get_app_info` listing is different: it is computed on
+ * every call — see apps/shell/src/main/mcp/tools/document-tools.ts.)
+ */
 export async function loadTypedSchemas(): Promise<TypedSchemas> {
   const [docs, sheets, slides, hwp, diagram, map] = await Promise.all(
     (['docs', 'sheets', 'slides', 'hwp', 'diagram', 'map'] as const).map(loadCatalog),
   )
+  // after the catalogs (their docsModules sets up the DOM the shared modules need)
+  const collab = await collaborationOpVariants()
   return {
-    'docs-ops': opsSchemaFromCatalog(docs),
+    'docs-ops': withExtraOpVariants(opsSchemaFromCatalog(docs), collab),
     'sheets-ops': opsSchemaFromCatalog(sheets),
     'slides-ops': opsSchemaFromCatalog(slides),
     'hwp-ops': opsSchemaFromCatalog(hwp),

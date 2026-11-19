@@ -2,6 +2,10 @@ import { existsSync } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { PRODUCT_NAME } from '@genoffice/i18n'
 import { z } from 'zod'
+import {
+  collaborationBoundaryListings,
+  collaborationBuildInputAvailable,
+} from '../../../../../../packages/cli/src/mcp/collaboration-build-boundary'
 import { createFileViaCli, readDocxTextViaCli } from '../headless-cli'
 import type { McpToolDefinition } from '../mcp-server'
 import { capabilityReport, generateExtension } from './formats'
@@ -18,6 +22,17 @@ import type { CliRunner } from '../cli-runner'
  * The visible document session is the part the CLI cannot do: driving the
  * editor tab the user has open. Dependencies are injected so this module stays
  * free of Electron and is unit-testable in a plain Node environment.
+ *
+ * C01 manual-duplication inventory (PRODUCT_PLAN §1.1 — catalogued, not
+ * refactored here): (a) the zod input schemas of insert_content /
+ * replace_blocks / insert_picture / read_document / read_blocks below mirror
+ * the built-in AGENT_TOOLS input schemas by hand; (b) the command routing
+ * `McpEditorCommandName` ↔ docs mcp-bridge switch ↔ executeTool cases is
+ * hand-mirrored across apps/shell/src/main/mcp, apps/docs/src/renderer/
+ * mcp-bridge.ts and apps/docs/src/renderer/ai/tools.ts. New shared
+ * capabilities deliberately do NOT add to either duplication: they ride
+ * `apply_ops` through the shared handler and expose their input description
+ * through the injected listing above (one definition object).
  */
 
 export interface DocToolDeps {
@@ -42,6 +57,42 @@ export interface DocToolDeps {
    * headless/unit runs, where a `document` argument is refused.
    */
   resolveTarget?: TargetResolver
+  /**
+   * C01 build-gate input (NEW, proposed by C01 — not a pre-existing flag):
+   * the externally allowed collaboration capability listings for
+   * `get_app_info`, supplied as a QUERY-TIME fetcher (not a snapshot array):
+   * the approved wiring is `() => collaborationCapabilityListings('app-mcp')`
+   * (apps/docs/src/renderer/ai/tools.ts) and `get_app_info` calls it on every
+   * query, so a re-query on the same server instance reflects catalog changes
+   * without a rebuild. Its output is already filtered by the one shared
+   * exposure policy (private hidden, live route required), so this module never
+   * re-implements those rules and never hand-copies the schema (PRODUCT_PLAN
+   * §1: no second schema). Hand-assembled arrays bypass the exposure policy and
+   * are not a supported input. Standard distributable builds pass nothing and
+   * expose nothing (the `get_app_info` response then keeps its exact previous
+   * shape — no `collaborationCapabilities` field at all). Execution of a
+   * capability rides `apply_ops` through the shared handler (mcp-bridge →
+   * executeTool), so no external-only handler exists.
+   *
+   * External capability list lifecycle (PRODUCT_PLAN §1.6 / A4), split by side.
+   * App-MCP side: the list is computed on each `get_app_info` call — a client
+   * sees a change by calling `get_app_info` again (no reconnect needed).
+   * CLI-MCP side: the `docs-ops` schemas are built ONCE per server process (see
+   * loadTypedSchemas) — a registration change or app update needs a server-side
+   * rebuild (process restart / new app version) before the served list changes,
+   * and the client's own cached copy then needs a tool-list refresh or
+   * reconnect. Reconnecting alone to the same running server never picks up
+   * registration changes. Agent-side caches are never auto-refreshed, and
+   * nothing promises equal feature quality across models.
+   */
+  collaborationCapabilities?: () => readonly CollaborationCapabilityListing[]
+}
+
+/** the externally visible part of a shared capability definition (see apps/docs/src/renderer/ai/tools.ts) */
+export interface CollaborationCapabilityListing {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
 }
 
 /** editor commands the docs renderer bridge understands (see docs shared/ipc.ts) */
@@ -70,6 +121,20 @@ export interface DocsControl {
 const DOCX_EXT = `.${generateExtension('docx')}`
 // read_docx goes through the CLI's `docs read`, which reads .odt the same way
 const READABLE_WORD_EXTS = new Set([DOCX_EXT, '.odt'])
+
+/**
+ * The approved build input's app-MCP supply (SPEC r6 지적 1, structurally fixed
+ * per SPEC r7 지적 1·2·3): the SAME definition objects the built-in renderer
+ * surface derives from reach this module through the shared build boundary —
+ * a static, bundled import (no source-checkout path, no dynamic import of the
+ * renderer catalog module, no runtime environment variable). The build wiring
+ * (apps/shell/electron.vite.config.ts) redirects the boundary's
+ * `collaboration-build-input` seam to the approved wiring module named by the
+ * BUILD-TIME input `GENOFFICE_COLLABORATION_FIXTURE_WIRING`; a standard
+ * distributable build resolves the empty stub and `get_app_info` keeps its
+ * exact previous response shape. External capability list lifecycle: see
+ * DocToolDeps — the app-MCP list is computed on every `get_app_info` call.
+ */
 
 /** sanitize a title into a file base name (mirrors docs' sanitizeAiDocFileBase) */
 export function sanitizeFileBase(title: string): string {
@@ -236,18 +301,40 @@ export function createDocumentTools(deps: DocToolDeps, host: SessionHost): McpTo
         'Report GenOffice version, the default save folder, the document formats this server can ' +
         "generate, and the editor's full open/save/export format matrix per family.",
       inputSchema: {},
-      handler: () => ({
-        name: PRODUCT_NAME,
-        version: deps.version,
-        defaultSaveDir: deps.defaultSaveDir(),
-        // Every format listed here is written by a headless create/read tool, and
-        // all of them are opt-in: with background generation off there is no
-        // generate tool at all, so advertising docx/pptx/xlsx would describe
-        // capabilities this client cannot reach.
-        formats: deps.background === false ? [] : ['docx', ...(deps.extraFormats ?? [])],
-        // editor truth vs. what this server exposes — see tools/formats.ts
-        families: capabilityReport({ generating: deps.background !== false }),
-      }),
+      handler: async () => {
+        // C01: shared collaboration capabilities, fetched at query time through
+        // the common catalog's boundary API (already policy-filtered — see
+        // DocToolDeps). Supplied by the injected provider, or by the shared
+        // build boundary when this build carried a wiring input (SPEC r7 지적
+        // 2). Present only when a supply route exists: a standard distributable
+        // build's response keeps its previous shape (no field at all).
+        const supplied = deps.collaborationCapabilities
+          ? deps.collaborationCapabilities()
+          : collaborationBuildInputAvailable()
+            ? collaborationBoundaryListings('app-mcp')
+            : undefined
+        return {
+          name: PRODUCT_NAME,
+          version: deps.version,
+          defaultSaveDir: deps.defaultSaveDir(),
+          // Every format listed here is written by a headless create/read tool, and
+          // all of them are opt-in: with background generation off there is no
+          // generate tool at all, so advertising docx/pptx/xlsx would describe
+          // capabilities this client cannot reach.
+          formats: deps.background === false ? [] : ['docx', ...(deps.extraFormats ?? [])],
+          // editor truth vs. what this server exposes — see tools/formats.ts
+          families: capabilityReport({ generating: deps.background !== false }),
+          ...(supplied
+            ? {
+                collaborationCapabilities: supplied.map(({ name, description, inputSchema }) => ({
+                  name,
+                  description,
+                  inputSchema,
+                })),
+              }
+            : {}),
+        }
+      },
     },
     ...createDocxContentTools(deps, host),
   ]
