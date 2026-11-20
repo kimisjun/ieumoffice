@@ -18,7 +18,11 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { createDocRunLog, type DocRunReceiptLike } from '../src/renderer/ai/run-changes'
+import {
+  createDocRunLog,
+  runAsOwnDispatch,
+  type DocRunReceiptLike,
+} from '../src/renderer/ai/run-changes'
 
 const receipt = (over: Partial<DocRunReceiptLike> = {}): DocRunReceiptLike => ({
   runId: 'w1',
@@ -96,7 +100,14 @@ describe('P1: the restore reference is re-read from the log at use time', () => 
   it('a released or replaced record offers no restore reference', () => {
     const log = createDocRunLog()
     log.setDocumentKey('doc-A')
+    // the run's own change lands as its tagged dispatch run; the restore
+    // reference follows the dispatch proof (C04U r9), never the registration
+    const call = {}
+    runAsOwnDispatch({ surface: 'builtin', call }, () =>
+      log.noteTransaction({ body: 'before' }, { body: 'after' }, true),
+    )
     const record = log.loadBuiltin({ state: 'applied', count: 1 }, {} as ProseMirrorNode)
+    log.noteOwnChange(record.key, { body: 'before' }, call)
     expect(log.restoreRef(record.key)).toBeDefined()
 
     log.setDocumentKey('doc-B')

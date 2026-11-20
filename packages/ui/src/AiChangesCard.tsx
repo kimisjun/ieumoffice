@@ -79,6 +79,7 @@ export function AiChangesCard({
   lines,
   canRevert,
   revertsLater = false,
+  revertBlocked = false,
   onRevert,
   onClearMarks,
   onShowLine,
@@ -93,6 +94,12 @@ export function AiChangesCard({
   readonly canRevert: boolean
   /** taking this run back also takes back the AI runs after it */
   readonly revertsLater?: boolean
+  /**
+   * C04U (POLICY-UNDO): the editor refuses the whole-run rollback right now —
+   * the document was edited after this run's changes. The note shows the shared
+   * `refused` reason and the button stays out of reach.
+   */
+  readonly revertBlocked?: boolean
   readonly onRevert?: (() => void) | undefined
   /** set while the editor marks these changes on the document */
   readonly onClearMarks?: (() => void) | null | undefined
@@ -100,7 +107,7 @@ export function AiChangesCard({
   readonly onShowLine?: ((index: number) => void) | undefined
 }): React.JSX.Element {
   const labels = aiChangesLabels(lang)
-  const note = aiChangesNote(labels, state)
+  const note = aiChangesNote(labels, state) ?? (revertBlocked ? labels.refused : null)
   const undone = state === 'reverted' || state === 'partial'
   return (
     <div className="ai-run-changes" data-state={state} role="group">
@@ -121,8 +128,14 @@ export function AiChangesCard({
             type="button"
             className="ai-run-changes-revert"
             data-action="ai-changes-revert"
-            title={revertsLater ? labels.revertLaterTitle : labels.revertTitle}
-            disabled={!canRevert}
+            title={
+              revertBlocked
+                ? labels.refused
+                : revertsLater
+                  ? labels.revertLaterTitle
+                  : labels.revertTitle
+            }
+            disabled={!canRevert || revertBlocked}
             onClick={onRevert}
           >
             {labels.revert}

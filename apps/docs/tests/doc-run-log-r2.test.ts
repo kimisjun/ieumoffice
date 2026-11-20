@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import {
   createDocRunLog,
+  runAsOwnDispatch,
   runChangesState,
   type DocRunReceiptLike,
 } from '../src/renderer/ai/run-changes'
@@ -27,6 +28,11 @@ const receipt = (over: Partial<DocRunReceiptLike> = {}): DocRunReceiptLike => ({
   changes: 1,
   state: 'completed',
   snapshot: {},
+  // C04U (r9, 안2): `changeBinding` is retained for wire compatibility only —
+  // the log NEVER reads it. Restore evidence is the request's own tagged
+  // dispatch run; a change report alone never publishes a restore point
+  // (R7-01 fail-closed)
+  changeBinding: { before: { body: 'before' }, after: { body: 'after' } },
   ...over,
 })
 
@@ -34,7 +40,14 @@ describe('P0: records belong to the document instance', () => {
   it('a replaced document leaves no cards behind and its references are inert', () => {
     const log = createDocRunLog()
     log.setDocumentKey('doc-A')
+    // the run's own change lands as its tagged dispatch run; the restore point
+    // follows the dispatch proof (C04U r9), never the registration
+    const call = {}
+    runAsOwnDispatch({ surface: 'builtin', call }, () =>
+      log.noteTransaction({ body: 'before' }, { body: 'after' }, true),
+    )
     const record = log.loadBuiltin({ state: 'applied', count: 1 }, {} as ProseMirrorNode)
+    log.noteOwnChange(record.key, { body: 'before' }, call)
     expect(log.canRevert(record.key)).toBe(true)
 
     // the same editor opens another document (or a new one): the panel rebinds
@@ -87,8 +100,21 @@ describe('P1-1: record order follows the restore point, not the report time', ()
 
   it('an earlier external work is NOT taken back by a later built-in run', () => {
     const log = createDocRunLog()
-    log.observe(receipt({ runId: 'x1', state: 'completed', snapshot: {} }))
+    // the external request dispatches its own tagged run first…
+    const x1Call = {}
+    runAsOwnDispatch({ surface: 'mcp', call: x1Call }, () =>
+      log.noteTransaction({ body: 'x1-before' }, { body: 'x1-after' }, true),
+    )
+    // …and its receipt lands right after (the serialized bridge's order) —
+    // the receipt carries its own request's call identity (R9-01)
+    log.observe(receipt({ runId: 'x1', state: 'completed', snapshot: {}, dispatch: x1Call }))
+    // the later built-in run lands its own tagged change (C04U r9)
+    const builtinCall = {}
+    runAsOwnDispatch({ surface: 'builtin', call: builtinCall }, () =>
+      log.noteTransaction({ body: 'bi-before' }, { body: 'bi-after' }, true),
+    )
     const builtin = log.beginBuiltin({} as ProseMirrorNode)
+    log.noteOwnChange(builtin.key, { body: 'bi-before' }, builtinCall)
     log.updateBuiltin(builtin.key, { state: 'applied', count: 1 })
     log.revert(builtin.key)
     const external = log.records()[0]!
@@ -120,7 +146,7 @@ describe('P1-3: every change publishes a new snapshot array', () => {
 })
 
 describe('P2: the work keeps its accumulated landed changes', () => {
-  it('counts the real changes across the work\'s requests', () => {
+  it("counts the real changes across the work's requests", () => {
     const log = createDocRunLog()
     log.observe(receipt({ changes: 1, state: 'changed' }))
     log.observe(receipt({ changes: 2, state: 'changed' }))
@@ -137,7 +163,13 @@ describe('P1-4: transcript reload restores records without restore references', 
   it('persisted work metadata reloads as its own state, never as a live undo', () => {
     const log = createDocRunLog()
     // what the persist path stores: state + count, no snapshot
-    const stored = [{ key: 'builtin:1', origin: 'builtin' as const, changes: { state: 'applied' as const, count: 3 } }]
+    const stored = [
+      {
+        key: 'builtin:1',
+        origin: 'builtin' as const,
+        changes: { state: 'applied' as const, count: 3 },
+      },
+    ]
     log.loadStored(stored)
     const record = log.records()[0]!
     expect(record.restore).toBe('restored')

@@ -26,6 +26,7 @@ import {
   documentRunLog,
   observeDocumentRun,
   resetDocumentRunLog,
+  runAsOwnDispatch,
   type DocRunReceiptLike,
 } from '../src/renderer/ai/run-changes'
 import { noteDocumentSwapped } from '../src/renderer/file-actions'
@@ -62,6 +63,28 @@ function createEditor(): Editor {
 
 const texts = (editor: Editor): string[] =>
   editor.state.doc.content.content.map((n) => n.textContent)
+
+/**
+ * The work's own change as the external bridge's request produces it: the mark
+ * lands in one transaction (like the bridge's executor sets it) and the whole
+ * edit runs inside the request's own tagged dispatch run (C04U r9 — the
+ * restore point binds to that dispatch, never to the receipt's registration).
+ * A fresh call object per request.
+ */
+function workEdit(editor: Editor, label: string): unknown {
+  const call = {}
+  runAsOwnDispatch({ surface: 'mcp', call }, () => {
+    let pos = 0
+    for (let i = 0; i < editor.state.doc.childCount; i++) pos += editor.state.doc.child(i).nodeSize
+    const tr = editor.state.tr.insertText(label, pos - 1, pos - 1)
+    const last = tr.doc.childCount - 1
+    const lastBlock = tr.doc.child(last)
+    tr.setNodeMarkup(last, undefined, { ...lastBlock.attrs, aiChanged: true })
+    editor.view.dispatch(tr)
+  })
+  // R9-01: the call object is the request's identity — the receipt carries it
+  return call
+}
 
 function mount(element: React.ReactElement): { container: HTMLElement; cleanup: () => void } {
   const container = document.createElement('div')
@@ -131,12 +154,12 @@ describe('the panel shows external works through the shared card', () => {
       await flush()
       expect(container.querySelector('.ai-run-log-record')).toBeNull()
 
-      // the document changed under the bridge's work…
-      let pos = 0
-      for (let i = 0; i < editor.state.doc.childCount; i++) pos += editor.state.doc.child(i).nodeSize
-      editor.view.dispatch(editor.state.tr.insertText('Added', pos - 1, pos - 1))
+      // the document changed under the bridge's work — its own change carries
+      // the mark in one transaction and lands in the request's own tagged
+      // dispatch run (C04U r9 attribution contract)
+      const call = workEdit(editor, 'Added')
       await act(async () => {
-        observeDocumentRun(receipt({ snapshot: snapshot as ProseMirrorNode }))
+        observeDocumentRun(receipt({ snapshot: snapshot as ProseMirrorNode, dispatch: call }))
       })
       await flush()
 
@@ -168,9 +191,30 @@ describe('the panel shows external works through the shared card', () => {
       await flush()
       await act(async () => {
         for (let i = 0; i < MAX_ROLLBACK_SNAPSHOTS + 2; i++) {
+          // each work really changed the document in its own tagged dispatch
+          // run (C04U r9), and its receipt lands right after — the serialized
+          // bridge's order
+          const call = workEdit(editor, `W${i}`)
           observeDocumentRun(
-            receipt({ runId: `w${i}`, snapshot: {} as ProseMirrorNode, changes: 1, state: 'completed' }),
+            receipt({
+              runId: `w${i}`,
+              snapshot: {} as ProseMirrorNode,
+              changes: 1,
+              state: 'completed',
+              // R9-01: the receipt carries its own request's call identity
+              dispatch: call,
+              // C04U (r9, 안2): `changeBinding` is wire compatibility only —
+              // the log NEVER reads it; the restore point binds to the
+              // request's own tagged dispatch run above
+              changeBinding: {
+                before: { body: `w${i}-before` },
+                after: { body: `w${i}-after` },
+              },
+            }),
           )
+          // one synchronous run of dispatches is one stretch — close this
+          // work's stretch before the next work's dispatch opens its own
+          await Promise.resolve()
         }
       })
       await flush()
@@ -179,7 +223,9 @@ describe('the panel shows external works through the shared card', () => {
       // only the newest MAX_ROLLBACK_SNAPSHOTS still offer the restore
       expect(revertButtons(container)).toHaveLength(MAX_ROLLBACK_SNAPSHOTS)
       // the released ones show as expired — never as an actionable card
-      const expired = container.querySelectorAll('.ai-run-log-record .ai-run-changes[data-state="expired"]')
+      const expired = container.querySelectorAll(
+        '.ai-run-log-record .ai-run-changes[data-state="expired"]',
+      )
       expect(expired).toHaveLength(2)
     } finally {
       cleanup()
@@ -195,8 +241,20 @@ describe('P0: a replaced document shows none of the old cards', () => {
     const snapshot = captureRollbackSnapshot(editor)
     const first = mount(createElement(AiPanel, { editor, blocks: [], settings, open: true }))
     await flush()
+    // the work really changed the document in its own tagged dispatch run
+    // (C04U r9) before its receipt lands
+    const call = workEdit(editor, 'WorkEdit')
     await act(async () => {
-      observeDocumentRun(receipt({ snapshot: snapshot as ProseMirrorNode }))
+      observeDocumentRun(
+        receipt({
+          snapshot: snapshot as ProseMirrorNode,
+          // R9-01: the receipt carries its own request's call identity
+          dispatch: call,
+          // C04U (r9, 안2): `changeBinding` is wire compatibility only — the
+          // log NEVER reads it
+          changeBinding: { before: snapshot, after: { body: 'changed' } },
+        }),
+      )
     })
     await flush()
     expect(revertButtons(first.container)).toHaveLength(1)
@@ -229,8 +287,21 @@ describe('r2 P0: a work is bound to the document it was born on', () => {
     const snapshot = captureRollbackSnapshot(editor)
     const first = mount(createElement(AiPanel, { editor, blocks: [], settings, open: true }))
     await flush()
+    // the work really changed the document in its own tagged dispatch run
+    // (C04U r9) before its receipt lands
+    const call = workEdit(editor, 'WorkEdit')
     await act(async () => {
-      observeDocumentRun(receipt({ runId: 'w1', snapshot: snapshot as ProseMirrorNode }))
+      observeDocumentRun(
+        receipt({
+          runId: 'w1',
+          snapshot: snapshot as ProseMirrorNode,
+          // R9-01: the receipt carries its own request's call identity
+          dispatch: call,
+          // C04U (r9, 안2): `changeBinding` is wire compatibility only — the
+          // log NEVER reads it
+          changeBinding: { before: snapshot, after: { body: 'changed' } },
+        }),
+      )
     })
     await flush()
     expect(revertButtons(first.container)).toHaveLength(1)
@@ -254,7 +325,7 @@ describe('r2 P0: a work is bound to the document it was born on', () => {
           .records()
           .filter((r) => r.documentKey === '1'),
       ).toHaveLength(0)
-      // …and B's body is untouched
+      // …and the late receipt lands nothing new on B's body
       expect(texts(editor).join(' ')).toContain('Origin')
       expect(texts(editor).join(' ')).not.toContain('Added')
     } finally {
@@ -278,7 +349,9 @@ describe('P1-4: the transcript reload path restores records without undo points'
       await flush()
       await flush()
       // the stored work record is back in the document-owned log…
-      const restored = documentRunLog().records().filter((r) => r.restore === 'restored')
+      const restored = documentRunLog()
+        .records()
+        .filter((r) => r.restore === 'restored')
       expect(restored).toHaveLength(1)
       expect(restored[0]!.snapshot).toBeUndefined()
       expect(documentRunLog().canRevert(restored[0]!.key)).toBe(false)

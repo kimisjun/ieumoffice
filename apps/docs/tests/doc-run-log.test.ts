@@ -12,13 +12,15 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { editorExtensions } from '../src/renderer/editor/extensions'
-import { installMcpBridge, type McpBridgeDeps } from '../src/renderer/mcp-bridge'
+import { installMcpBridge } from '../src/renderer/mcp-bridge'
 import { restoreRollbackSnapshot } from '../src/renderer/ai/rollback-snapshot'
 import {
+  attachDocTransactionFeed,
   createDocRunLog,
   documentRunLog,
   observeDocumentRun,
   resetDocumentRunLog,
+  runAsOwnDispatch,
   runChangesState,
 } from '../src/renderer/ai/run-changes'
 import { MAX_ROLLBACK_SNAPSHOTS } from '../src/renderer/ai/chat-retention'
@@ -67,13 +69,17 @@ interface SendOptions {
 }
 
 interface Harness {
-  send: (command: McpCommandMessage['command'], payload: unknown, options?: SendOptions) => Promise<McpCommandResult>
+  send: (
+    command: McpCommandMessage['command'],
+    payload: unknown,
+    options?: SendOptions,
+  ) => Promise<McpCommandResult>
   uninstall: () => void
 }
 
 function install(
   editor: Editor,
-  onRun: McpBridgeDeps['onRun'],
+  log: ReturnType<typeof createDocRunLog>,
   options: { documentId?: () => string } = {},
 ): Harness {
   let handler: ((message: McpCommandMessage) => void) | undefined
@@ -97,10 +103,14 @@ function install(
       fileName: 'test.docx',
     },
   } as unknown as FileActionContext
-  const uninstall = installMcpBridge({
+  // C04U (r8): the harness wires the log's transaction feed before any work
+  // can run — the production panel does exactly this (R7-01: a restore point
+  // is published only on transaction evidence, never on the registration)
+  const detachFeed = attachDocTransactionFeed(editor, log)
+  const uninstallBridge = installMcpBridge({
     getCtx: () => ctx,
     ...(options.documentId ? { documentId: options.documentId } : {}),
-    onRun,
+    onRun: (receipt) => log.observe(receipt),
   })
   let seq = 0
   const send = (
@@ -118,13 +128,17 @@ function install(
       ...(opts.runId === undefined ? {} : { runId: opts.runId }),
       ...(opts.runEnd === undefined ? {} : { runEnd: opts.runEnd }),
       ...(opts.connectionId === undefined ? {} : { connectionId: opts.connectionId }),
-      ...(opts.expectedRevision === undefined
-        ? {}
-        : { expectedRevision: opts.expectedRevision }),
+      ...(opts.expectedRevision === undefined ? {} : { expectedRevision: opts.expectedRevision }),
     })
     return result
   }
-  return { send, uninstall }
+  return {
+    send,
+    uninstall: () => {
+      uninstallBridge()
+      detachFeed()
+    },
+  }
 }
 
 const texts = (editor: Editor): string[] =>
@@ -141,7 +155,7 @@ describe('the document-owned run log loads external works', () => {
   it('records one confirmed work with its connection/document/request identity', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
       await h.send(
         'insert_content',
@@ -167,7 +181,7 @@ describe('the document-owned run log loads external works', () => {
   it('shows no record and no card for reads, dry-runs and change-less works', async () => {
     const editor = createEditor([para('Quiet')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
       await h.send('read_document', {})
       await h.send('read_blocks', { startBlockIndex: 0, endBlockIndex: 0 })
@@ -184,11 +198,23 @@ describe('the document-owned run log loads external works', () => {
   it('keeps one work one record across requests, and two connections two records', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
-      await h.send('insert_content', { html: '<p>One</p>', afterBlockIndex: 0 }, { runId: 'w1', connectionId: 'conn-A' })
-      await h.send('insert_content', { html: '<p>Two</p>', afterBlockIndex: 0 }, { runId: 'w1', connectionId: 'conn-A', runEnd: 'complete' })
-      await h.send('insert_content', { html: '<p>Three</p>', afterBlockIndex: 0 }, { runId: 'w1', connectionId: 'conn-B' })
+      await h.send(
+        'insert_content',
+        { html: '<p>One</p>', afterBlockIndex: 0 },
+        { runId: 'w1', connectionId: 'conn-A' },
+      )
+      await h.send(
+        'insert_content',
+        { html: '<p>Two</p>', afterBlockIndex: 0 },
+        { runId: 'w1', connectionId: 'conn-A', runEnd: 'complete' },
+      )
+      await h.send(
+        'insert_content',
+        { html: '<p>Three</p>', afterBlockIndex: 0 },
+        { runId: 'w1', connectionId: 'conn-B' },
+      )
       const records = log.records()
       expect(records).toHaveLength(2)
       const same = records.find((r) => r.connectionId === 'conn-A')!
@@ -204,9 +230,13 @@ describe('the existing card and restore callback serve the log', () => {
   it('takes the document back to before the work and a new work can run afterwards', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
-      await h.send('insert_content', { html: '<p>Added</p>', afterBlockIndex: 0 }, { runId: 'w1', connectionId: 'conn-A', runEnd: 'complete' })
+      await h.send(
+        'insert_content',
+        { html: '<p>Added</p>', afterBlockIndex: 0 },
+        { runId: 'w1', connectionId: 'conn-A', runEnd: 'complete' },
+      )
       expect(texts(editor)).toContain('Added')
       const record = log.records()[0]!
       // the card state the existing AiChangesCard reads
@@ -226,7 +256,11 @@ describe('the existing card and restore callback serve the log', () => {
       // a restore moves every block index, so the client rebinds with a read first
       const rebound = await h.send('read_document', {})
       expect(rebound.ok, rebound.error).toBe(true)
-      const rework = await h.send('insert_content', { html: '<p>Second</p>', afterBlockIndex: 0 }, { runId: 'w2', connectionId: 'conn-A', runEnd: 'complete' })
+      const rework = await h.send(
+        'insert_content',
+        { html: '<p>Second</p>', afterBlockIndex: 0 },
+        { runId: 'w2', connectionId: 'conn-A', runEnd: 'complete' },
+      )
       expect(rework.ok, rework.error).toBe(true)
       expect(log.records()).toHaveLength(2)
       expect(texts(editor)).toContain('Second')
@@ -238,7 +272,7 @@ describe('the existing card and restore callback serve the log', () => {
   it('refuses a write bound to the pre-restore revision until the client reads again', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
       const first = await h.send(
         'insert_content',
@@ -280,8 +314,12 @@ describe('the existing card and restore callback serve the log', () => {
   it('keeps the record and a valid restore reference after the connection goes away', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
-    await h.send('insert_content', { html: '<p>Kept</p>', afterBlockIndex: 0 }, { runId: 'w1', connectionId: 'conn-A' })
+    const h = install(editor, log)
+    await h.send(
+      'insert_content',
+      { html: '<p>Kept</p>', afterBlockIndex: 0 },
+      { runId: 'w1', connectionId: 'conn-A' },
+    )
     // the connection drops mid-work: bridge teardown cancels the open work…
     h.uninstall()
     const records = log.records()
@@ -300,11 +338,15 @@ describe('record expiry is not an app restart', () => {
   it('releases old restore references at the retention cap as "released"', async () => {
     const editor = createEditor([para('Origin')])
     const log = createDocRunLog()
-    const h = install(editor, log.observe)
+    const h = install(editor, log)
     try {
       const total = MAX_ROLLBACK_SNAPSHOTS + 2
       for (let i = 0; i < total; i++) {
-        await h.send('insert_content', { html: `<p>P${i}</p>`, afterBlockIndex: 0 }, { runId: `w${i}`, connectionId: 'conn-A', runEnd: 'complete' })
+        await h.send(
+          'insert_content',
+          { html: `<p>P${i}</p>`, afterBlockIndex: 0 },
+          { runId: `w${i}`, connectionId: 'conn-A', runEnd: 'complete' },
+        )
       }
       const records = log.records()
       expect(records).toHaveLength(total)
@@ -344,7 +386,15 @@ describe('the built-in path loads the same record', () => {
   it('records a built-in run and its rollback marks the same verdicts', () => {
     const log = createDocRunLog()
     const snapshot = {} as ProseMirrorNode
+    // the run's own change lands as this call's tagged dispatch run — the
+    // restore point follows the dispatch proof (C04U r9), never the
+    // registration's snapshot parameter
+    const call = {}
+    runAsOwnDispatch({ surface: 'builtin', call }, () =>
+      log.noteTransaction({ body: 'first-before' }, { body: 'first-after' }, true),
+    )
     const record = log.loadBuiltin({ state: 'applied', count: 1 }, snapshot)
+    log.noteOwnChange(record.key, { body: 'first-before' }, call)
     expect(record.origin).toBe('builtin')
     expect(log.records()).toHaveLength(1)
     expect(log.canRevert(record.key)).toBe(true)
@@ -353,7 +403,12 @@ describe('the built-in path loads the same record', () => {
     expect(after.changes?.state).toBe('reverted')
     expect(after.snapshot).toBeUndefined()
     // a later run taken back with it (the existing afterRollback rule)
+    const laterCall = {}
+    runAsOwnDispatch({ surface: 'builtin', call: laterCall }, () =>
+      log.noteTransaction({ body: 'later-before' }, { body: 'later-after' }, true),
+    )
     const later = log.loadBuiltin({ state: 'applied', count: 1 }, {} as ProseMirrorNode)
+    log.noteOwnChange(later.key, { body: 'later-before' }, laterCall)
     const earlier = log.records()[0]!
     void earlier
     log.revert(record.key)

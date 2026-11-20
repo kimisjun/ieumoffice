@@ -60,6 +60,15 @@ export interface ExternalRunReceipt {
   failures: number
   /** the existing rollback snapshot registered once before the first real change */
   snapshot: ProseMirrorNode | null
+  /**
+   * C04U (R9-01): the individual request's call object — the immutable
+   * identity handed from the executing request to the receipt, so the
+   * document-owned log adopts exactly this request's own tagged dispatch and
+   * nothing else (never another work's unclaimed evidence). Cleared at every
+   * request start and on cancellation: a receipt that executes nothing
+   * carries no identity and adopts nothing.
+   */
+  dispatch?: unknown
 }
 
 function runSummary(receipt: ExternalRunReceipt): McpRunSummary {
@@ -177,6 +186,8 @@ function createRunRecorder(options: {
       if (record.closed) return
       record.closed = true
       record.receipt.state = 'cancelled'
+      // a cancel executes nothing: its receipt carries no call identity
+      record.receipt.dispatch = undefined
       emit(record.receipt)
     },
     cancelOpen() {
@@ -184,6 +195,8 @@ function createRunRecorder(options: {
         if (!record.closed) {
           record.closed = true
           record.receipt.state = 'cancelled'
+          // teardown cancels execute nothing: no call identity, no adoption
+          record.receipt.dispatch = undefined
           emit(record.receipt)
         }
       }
@@ -341,10 +354,21 @@ async function executeRun(
   if (!editor || !ctx.doc) throw new Error('the document is not ready')
   const currentRevision = revisionOf(tracker, editor)
   const mutating = isMutatingCommand(command, payload)
+  // C04U (R9-01): the executing request's own call identity rides the receipt
+  // from the executor to the document-owned log — the receipt is what
+  // attributes a change to exactly this request's dispatch
+  const exec = (call: Parameters<typeof executeTool>[1]): ReturnType<typeof executeTool> => {
+    if (receipt) receipt.dispatch = call
+    return executeTool(editor, call, numIdsFor(ctx))
+  }
   // C02 (G-B) per-request revision verification: a mutating request bound to a
   // revision the document has moved on from is refused BEFORE anything changes,
   // so a write based on an old state never lands (the document stays as it is).
-  if (mutating && message.expectedRevision !== undefined && message.expectedRevision !== currentRevision) {
+  if (
+    mutating &&
+    message.expectedRevision !== undefined &&
+    message.expectedRevision !== currentRevision
+  ) {
     throw new Error(
       `the document has changed since the revision this write was bound to (expected revision ` +
         `${message.expectedRevision}, current revision ${currentRevision}); read_document again ` +
@@ -374,11 +398,7 @@ async function executeRun(
       }
       registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
-      const outcome = await executeTool(
-        editor,
-        { id: 'mcp', name: 'insert_content', input: { ...input } },
-        numIdsFor(ctx),
-      )
+      const outcome = await exec({ id: 'mcp', name: 'insert_content', input: { ...input } })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
       return {
@@ -394,11 +414,7 @@ async function executeRun(
       if (typeof input.html !== 'string') throw new Error('replace_blocks requires "html"')
       registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
-      const outcome = await executeTool(
-        editor,
-        { id: 'mcp', name: 'replace_blocks', input: { ...input } },
-        numIdsFor(ctx),
-      )
+      const outcome = await exec({ id: 'mcp', name: 'replace_blocks', input: { ...input } })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
       return {
@@ -417,15 +433,11 @@ async function executeRun(
       // behaves exactly like the built-in agent's.
       if (input.dryRun !== true) registerRunSnapshot(receipt, editor)
       const bound = input.dryRun === true ? undefined : captureBinding(editor, currentRevision)
-      const outcome = await executeTool(
-        editor,
-        {
-          id: 'mcp',
-          name: 'apply_ops',
-          input: { ops: input.ops, ...(input.dryRun === true ? { dryRun: true } : {}) },
-        },
-        numIdsFor(ctx),
-      )
+      const outcome = await exec({
+        id: 'mcp',
+        name: 'apply_ops',
+        input: { ops: input.ops, ...(input.dryRun === true ? { dryRun: true } : {}) },
+      })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       if (input.dryRun !== true) clearAiChangedFlags(editor)
       return {
@@ -445,11 +457,7 @@ async function executeRun(
       // built-in agent's insert_picture (its stale-index guard applies too).
       registerRunSnapshot(receipt, editor)
       const bound = captureBinding(editor, currentRevision)
-      const outcome = await executeTool(
-        editor,
-        { id: 'mcp', name: 'insert_picture', input: { ...input } },
-        numIdsFor(ctx),
-      )
+      const outcome = await exec({ id: 'mcp', name: 'insert_picture', input: { ...input } })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
       return {
@@ -461,11 +469,7 @@ async function executeRun(
     }
 
     case 'read_document': {
-      const outcome = await executeTool(
-        editor,
-        { id: 'mcp', name: 'get_document_context', input: {} },
-        numIdsFor(ctx),
-      )
+      const outcome = await exec({ id: 'mcp', name: 'get_document_context', input: {} })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       // G-B: a read reports the state a later write can bind to — the pre-save
       // content (unsaved edits included, in `text`), the selection range and
@@ -478,19 +482,15 @@ async function executeRun(
       // The shared executor enforces the range, the read cap and the paging
       // offset, and marks the document seen on success — the same freshness
       // baseline read_document establishes for index-addressed writes.
-      const outcome = await executeTool(
-        editor,
-        {
-          id: 'mcp',
-          name: 'read_blocks',
-          input: {
-            startBlockIndex: input.startBlockIndex,
-            endBlockIndex: input.endBlockIndex,
-            ...(input.offset === undefined ? {} : { offset: input.offset }),
-          },
+      const outcome = await exec({
+        id: 'mcp',
+        name: 'read_blocks',
+        input: {
+          startBlockIndex: input.startBlockIndex,
+          endBlockIndex: input.endBlockIndex,
+          ...(input.offset === undefined ? {} : { offset: input.offset }),
         },
-        numIdsFor(ctx),
-      )
+      })
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       return { text: outcome.output, revision: currentRevision }
     }
@@ -546,6 +546,9 @@ async function runCommand(
     }
   }
   if (receipt) receipt.requestIds.push(requestId)
+  // C04U (R9-01): this request starts with no call identity — only a call it
+  // actually executes may ride the receipt (a cancel executes nothing)
+  if (receipt) receipt.dispatch = undefined
   try {
     if (message.runEnd === 'cancel' && record) {
       // a cancel marker executes nothing: cancelling a work must never be able

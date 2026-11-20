@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import {
   createDocRunLog,
+  runAsOwnDispatch,
   runChangesState,
   type DocRunReceiptLike,
 } from '../src/renderer/ai/run-changes'
@@ -31,6 +32,11 @@ const receipt = (over: Partial<DocRunReceiptLike> = {}): DocRunReceiptLike => ({
   changes: 1,
   state: 'completed',
   snapshot: {},
+  // C04U (r9, 안2): `changeBinding` is retained for wire compatibility only —
+  // the log NEVER reads it. Restore evidence is the request's own tagged
+  // dispatch run; a change report alone never publishes a restore point
+  // (R7-01 fail-closed)
+  changeBinding: { before: { body: 'before' }, after: { body: 'after' } },
   ...over,
 })
 
@@ -48,8 +54,14 @@ describe('P0: a retired record never comes back', () => {
   it('the late cancel receipt of an evicted work recreates neither the card nor the restore reference', () => {
     const log = createDocRunLog()
     log.setDocumentKey('doc-A')
-    // the open work lands changes and pins its pre-change restore point
-    log.observe(receipt({ state: 'changed', changes: 1, snapshot: snap() }))
+    // the open work's request lands its change as its own tagged dispatch run…
+    const call = {}
+    runAsOwnDispatch({ surface: 'mcp', call }, () =>
+      log.noteTransaction({ body: 'w1-before' }, { body: 'w1-after' }, true),
+    )
+    // …and the receipt follows right after: the pre-change restore point binds
+    // to the request's real body dispatch (C04U r9)
+    log.observe(receipt({ state: 'changed', changes: 1, snapshot: snap(), dispatch: call }))
     expect(log.canRevert(key)).toBe(true)
 
     // the retention cap pushes the record out of the transcript entirely
@@ -107,19 +119,29 @@ describe('pins: an expired restore point stays expired', () => {
   it('a released restore point is not re-attached when a late receipt carries the snapshot again', () => {
     const log = createDocRunLog()
     log.setDocumentKey('doc-A')
-    // six snapshot-holding records: the snapshot cap releases the oldest one
-    log.observe(receipt({ runId: 'w0', changes: 1, snapshot: snap() }))
+    // six snapshot-holding records: each work really changed the document in
+    // its own tagged dispatch run (C04U r9 — the restore point binds to that
+    // dispatch, never to the registration), so the snapshot cap has real
+    // restore points to push out — the oldest one goes first
+    const w0Call = {}
+    runAsOwnDispatch({ surface: 'mcp', call: w0Call }, () =>
+      log.noteTransaction({ body: 'w0-before' }, { body: 'w0-after' }, true),
+    )
+    log.observe(receipt({ runId: 'w0', changes: 1, snapshot: snap(), dispatch: w0Call }))
     for (let i = 0; i < 5; i++) {
-      log.loadBuiltin({ state: 'applied', count: 1 }, snap())
+      const call = {}
+      runAsOwnDispatch({ surface: 'builtin', call }, () =>
+        log.noteTransaction({ body: `b${i}-before` }, { body: `b${i}-after` }, true),
+      )
+      const record = log.loadBuiltin({ state: 'applied', count: 1 }, snap())
+      log.noteOwnChange(record.key, { body: `b${i}-before` }, call)
     }
     const before = log.records().find((r) => r.runId === 'w0')!
     expect(before.snapshot).toBeUndefined()
     expect(before.restore).toBe('released')
 
     // the late receipt carries the C03 original snapshot again
-    log.observe(
-      receipt({ runId: 'w0', state: 'cancelled', changes: 1, snapshot: snap() }),
-    )
+    log.observe(receipt({ runId: 'w0', state: 'cancelled', changes: 1, snapshot: snap() }))
     const after = log.records().find((r) => r.runId === 'w0')!
     expect(after.snapshot).toBeUndefined()
     expect(after.restore).toBe('released')

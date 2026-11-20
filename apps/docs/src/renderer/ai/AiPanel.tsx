@@ -113,6 +113,7 @@ import { createFilesSkill } from './files-skill'
 import { boundChatHistory } from './chat-retention'
 import {
   afterRollback,
+  attachDocTransactionFeed,
   clearAiMarksTransaction,
   countAiMarkedBlocks,
   documentRunLog,
@@ -935,7 +936,11 @@ export function AiPanel({
    * revisions show the changes and the card names no count. Refs only: the loop keeps
    * the closure of the first render.
    */
-  const takeRunChanges = (): { changes: DocsRunChanges; runKey?: string } | Record<string, never> => {
+  const takeRunChanges = ():
+    { changes: DocsRunChanges; runKey?: string } | Record<string, never> => {
+    // C04U-R4-04: tool-bound before-documents never outlive their run — a
+    // reset mid-run skips the callback that would drop them
+    toolBeforeRef.current.clear()
     if (!runSnapshotRef.current) {
       // a run that changed nothing leaves no record: its pending record goes
       if (runLogKeyRef.current) {
@@ -1006,6 +1011,10 @@ export function AiPanel({
   const runSnapshotRef = useRef<ProseMirrorNode | null>(null)
   /** C04: the document-owned record of the run in flight (one per run, set at run end) */
   const runLogKeyRef = useRef<string | null>(null)
+  /** C04U (r4): the document each in-flight tool bound to at its start — the
+      before-state its own change is proven against (agent-core's snapshotBefore
+      is first-tool-only; every tool start captures its own) */
+  const toolBeforeRef = useRef(new Map<object, ProseMirrorNode>())
   /** last sent instruction, for one-click retry */
   const lastInstructionRef = useRef('')
   /** Tool activity of the whole run (with args/output, accumulated across turns) — for full
@@ -1335,6 +1344,9 @@ export function AiPanel({
       events: {
         onText: (text) => patchLastAssistant({ text }),
         onToolStart: (call) => {
+          // C04U (r4): the document this tool binds to — captured here, before
+          // it runs, so the tool's own change can be proven against it later
+          toolBeforeRef.current.set(call, editorRef.current.state.doc)
           // C04: the record takes its place at the restore point — the snapshot
           // is captured right after this start, so the pending record is
           // re-placed here until the first change lands (a work landing before
@@ -1368,6 +1380,20 @@ export function AiPanel({
               runLogKeyRef.current = documentRunLog().beginBuiltin(snapshotBefore).key
             }
           }
+          // C04U: a tool that proved its own document change (its mutation
+          // report) advances the later-edit reference — but only on its
+          // before/after proof (the state it bound to vs the state it left):
+          // a body left identical, a missing proof or a person's edit in
+          // between never advances it, and the closing updates and receipts
+          // never advance it at all
+          if (runLogKeyRef.current && execution.mutated) {
+            documentRunLog().noteOwnChange(
+              runLogKeyRef.current,
+              toolBeforeRef.current.get(call),
+              call,
+            )
+          }
+          toolBeforeRef.current.delete(call)
           // tracking off: the edit is accepted, its yellow marks stay until the next run (or
           // the card's clear); tracking on: revisions stay pending, handled in the Review tab
           // mind maps ride the UI-only display side channel onto the message
@@ -1809,6 +1835,9 @@ export function AiPanel({
     }
     abandonWriter()
     loopRef.current?.reset()
+    // C04U-R5-04: the generation reset skips in-flight tool callbacks, so they
+    // can never drop their before-documents — the reset releases them here
+    toolBeforeRef.current.clear()
     // servers off in this chat and "always allow in this chat" go too (user MCP spec 7.6)
     windowMcpState()?.newConversation()
     sendGate.reset()
@@ -1939,6 +1968,23 @@ export function AiPanel({
   }
 
   const rollback = (entryIdx: number, snapshot: ProseMirrorNode) => {
+    const runKey = chatNowRef.current[entryIdx]?.runKey
+    // C04U (POLICY-UNDO): a later human/other-task edit refuses the automatic
+    // full rollback; refused, the existing restore below does not run and the
+    // card shows the shared reason
+    if (documentRunLog().refuseRevert(runKey, editor.state.doc)) {
+      if (!runKey) {
+        // no record to carry the refusal: put it on the entry's own card
+        setChat((prev) =>
+          prev.map((entry, i) =>
+            i === entryIdx && entry.changes
+              ? { ...entry, changes: { ...entry.changes, state: 'refused' as const } }
+              : entry,
+          ),
+        )
+      }
+      return
+    }
     restoreRollbackSnapshot(editor, snapshot)
     // the point is from before the run's first edit, so it carries no marks
     marksShownRef.current = false
@@ -1948,7 +1994,6 @@ export function AiPanel({
     setChat((prev) => afterRollback(prev, entryIdx))
     // C04: the document-owned log follows the same rule — its records include
     // external works, which are not chat entries
-    const runKey = chatNowRef.current[entryIdx]?.runKey
     if (runKey) documentRunLog().revert(runKey)
   }
   /** the newest run that changed the document: the marks on the page are its */
@@ -1986,21 +2031,28 @@ export function AiPanel({
   // leave with it and its restore references are inert on the next one (P0)
   useEffect(() => {
     documentRunLog().setDocumentKey(() => String(currentDocGeneration()))
-  }, [])
-  useEffect(
-    () => {
-      const unsubscribe = documentRunLog().subscribe(() => {
-        setLogRecords(documentRunLog().records())
-        syncChatToLog()
-      })
-      // anything published before this subscriber registered (the document
-      // binding above) is reflected here, not missed
+    // C04U (정책 재정렬 2026-11-20): the word editor is a snapshot-kind editor
+    // — an earlier run's revert takes every later run back too (the button's
+    // balloon help warns; the later cards show 되돌림) and the existence of
+    // later edits is never a refusal reason (USER_DECISION_POLICY_ALIGNMENT
+    // over the maintainer's ADR 0151). The refusal gate stays the default
+    // policy of the undo-history editors (기존 구현 유지).
+    documentRunLog().setRevertPolicy('snapshot')
+    // C04U (r5): the transaction feed is the later-edit gate's proof source —
+    // tool mutations and person edits arrive as separate dispatch stretches
+    return attachDocTransactionFeed(editor, documentRunLog())
+  }, [editor])
+  useEffect(() => {
+    const unsubscribe = documentRunLog().subscribe(() => {
       setLogRecords(documentRunLog().records())
       syncChatToLog()
-      return unsubscribe
-    },
-    [],
-  )
+    })
+    // anything published before this subscriber registered (the document
+    // binding above) is reflected here, not missed
+    setLogRecords(documentRunLog().records())
+    syncChatToLog()
+    return unsubscribe
+  }, [])
   /** the existing restore callback of the shared card, for external records */
   const revertLogRecord = (record: DocRunRecord) => {
     // re-validated at click time: the restore reference is re-read from THIS
@@ -2009,6 +2061,9 @@ export function AiPanel({
     if (!log.canRevert(record.key)) return
     const snapshot = log.restoreRef(record.key)
     if (!snapshot) return
+    // C04U (POLICY-UNDO): one check-and-refuse — a later human/other-task edit
+    // refuses the automatic full rollback; the card shows the shared reason
+    if (log.refuseRevert(record.key, editor.state.doc)) return
     restoreRollbackSnapshot(editor, snapshot as ProseMirrorNode)
     marksShownRef.current = false
     setMarksShown(false)
@@ -2297,7 +2352,10 @@ export function AiPanel({
                     entry.snapshot !== undefined &&
                     (entry.runKey ? documentRunLog().canRevert(entry.runKey) : true)
                   }
-                  revertsLater={entry.runKey ? laterInLog(entry.runKey) : hasLaterAppliedRun(chat, i)}
+                  revertsLater={
+                    entry.runKey ? laterInLog(entry.runKey) : hasLaterAppliedRun(chat, i)
+                  }
+                  revertBlocked={documentRunLog().revertBlocked(entry.runKey, editor.state.doc)}
                   onRevert={() => {
                     // C04: the restore reference is re-read from the live log at
                     // click time — the chat copy never restores on its own
@@ -2393,6 +2451,7 @@ export function AiPanel({
                 count={record.changes?.count}
                 canRevert={!busy && documentRunLog().canRevert(record.key)}
                 revertsLater={hasLaterAppliedRun(logRecords, logRecords.indexOf(record))}
+                revertBlocked={documentRunLog().revertBlocked(record.key, editor.state.doc)}
                 onRevert={() => revertLogRecord(record)}
                 onClearMarks={null}
               />

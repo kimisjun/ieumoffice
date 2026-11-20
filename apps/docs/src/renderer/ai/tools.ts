@@ -12,6 +12,7 @@ import { t } from '../i18n/locale'
 import { MIND_MAP_LIMITS, MIND_MAP_TOOL, parseMindMapTree } from '@genoffice/agent-core/mind-map'
 import { undoDoubledEscapes } from '@genoffice/agent-core/doubled-escapes'
 import { executeOps, opNames } from './ops'
+import { runAsOwnDispatch, type OwnDispatchTag } from './run-changes'
 import { odtGuardRefusalText, odtToolRefusal, startOdtToolCall } from './odt-tools'
 import { isOdtSession } from '../odt-gate'
 import { clipExcerpt, repliesOf, resolveCommentAnchor } from './comment-ops'
@@ -1057,11 +1058,18 @@ async function executeAsyncTool(
           return fail(t('aiSumInsertImage'), 'stopped by the user; the image was not inserted')
         if (!read.ok || !read.base64)
           return fail(t('aiSumInsertImage'), read.error ?? 'the attached image could not be read')
-        return insertImageBytes(editor, read.base64, Number(call.input.maxWidthPx) || 480, signal, {
-          failLabel: t('aiSumInsertImage'),
-          doneLabel: t('aiSumInsertAttachedImage'),
-          blockLabel: 'Image (attached)',
-        })
+        return insertImageBytes(
+          editor,
+          call,
+          read.base64,
+          Number(call.input.maxWidthPx) || 480,
+          signal,
+          {
+            failLabel: t('aiSumInsertImage'),
+            doneLabel: t('aiSumInsertAttachedImage'),
+            blockLabel: 'Image (attached)',
+          },
+        )
       }
       const url = String(call.input.url ?? '')
       if (!/^https?:\/\//.test(url)) {
@@ -1070,7 +1078,7 @@ async function executeAsyncTool(
           'give either url (a direct image link) or attachment (the exact name of an image attached to this chat)',
         )
       }
-      return insertImageFromUrl(editor, url, Number(call.input.maxWidthPx) || 480, signal, {
+      return insertImageFromUrl(editor, call, url, Number(call.input.maxWidthPx) || 480, signal, {
         failLabel: t('aiSumInsertImage'),
         doneLabel: t('aiSumInsertWebImage'),
         blockLabel: 'Image (web)',
@@ -1093,6 +1101,7 @@ async function executeAsyncTool(
       }
       const inserted = await insertImageFromUrl(
         editor,
+        call,
         generated.url,
         Number(call.input.maxWidthPx) || 480,
         signal,
@@ -1247,8 +1256,11 @@ async function insertPicture(
   if (editedExternally(editor)) return fail(summary, STALE_DOC_ERROR)
   const pos = insertPosition(editor, call.input.afterBlockIndex)
   if ('error' in pos) return fail(summary, pos.error)
-  editor.chain().insertContentAt(pos.pos, built.node).run()
-  markDocSeen(editor)
+  // C04U (r9, 안2): the picture write is this call's tagged dispatch
+  runAsOwnDispatch(dispatchTagOf(call), () => {
+    editor.chain().insertContentAt(pos.pos, built.node).run()
+    markDocSeen(editor)
+  })
   return {
     output: `Inserted the ${float ? 'floating ' : ''}picture (${built.widthPx}x${built.heightPx}px) after block ${at.after}.`,
     mutated: true,
@@ -1259,6 +1271,7 @@ async function insertPicture(
 /** download a direct image URL and insert it at the cursor as a protected image block */
 async function insertImageFromUrl(
   editor: Editor,
+  call: AgentToolCall,
   url: string,
   maxW: number,
   signal: AbortSignal | undefined,
@@ -1269,12 +1282,13 @@ async function insertImageFromUrl(
   if (signal?.aborted)
     return fail(labels.failLabel, 'stopped by the user; the image was not inserted')
   if (!fetched) return fail(labels.failLabel, 'download failed (the image may not be accessible)')
-  return insertImageBytes(editor, fetched.base64, maxW, signal, labels)
+  return insertImageBytes(editor, call, fetched.base64, maxW, signal, labels)
 }
 
 /** The insertion half, shared by a downloaded picture and one attached to the chat. */
 async function insertImageBytes(
   editor: Editor,
+  call: AgentToolCall,
   base64: string,
   maxW: number,
   signal: AbortSignal | undefined,
@@ -1299,27 +1313,30 @@ async function insertImageBytes(
     // freshness baseline stale, so only our own insertion may mark the doc
     // seen. Checked right before the write — there is no async gap after.
     const userEditedDuringFetch = editedExternally(editor)
-    // The editor leaves a picture it just placed selected, and the user may have text
-    // selected: inserting over a selection would replace it (a second AI picture used to
-    // wipe out the first). A non-empty selection is kept and the picture goes after it.
-    const { selection } = editor.state
-    editor
-      .chain()
-      .focus()
-      .insertContentAt(selection.empty ? selection.from : selection.to, {
-        type: 'docProtected',
-        attrs: {
-          docxIndex: null,
-          blockType: 'image',
-          label: labels.blockLabel,
-          imageDataUrl: dataUrl,
-          imageWidthPx: w,
-          imageHeightPx: h,
-          genImage: { base64, mime, widthPx: w, heightPx: h },
-        },
-      })
-      .run()
-    if (!userEditedDuringFetch) markDocSeen(editor)
+    // C04U (r9, 안2): the image write is this call's tagged dispatch
+    runAsOwnDispatch(dispatchTagOf(call), () => {
+      // The editor leaves a picture it just placed selected, and the user may have text
+      // selected: inserting over a selection would replace it (a second AI picture used to
+      // wipe out the first). A non-empty selection is kept and the picture goes after it.
+      const { selection } = editor.state
+      editor
+        .chain()
+        .focus()
+        .insertContentAt(selection.empty ? selection.from : selection.to, {
+          type: 'docProtected',
+          attrs: {
+            docxIndex: null,
+            blockType: 'image',
+            label: labels.blockLabel,
+            imageDataUrl: dataUrl,
+            imageWidthPx: w,
+            imageHeightPx: h,
+            genImage: { base64, mime, widthPx: w, heightPx: h },
+          },
+        })
+        .run()
+      if (!userEditedDuringFetch) markDocSeen(editor)
+    })
     return {
       output: `Inserted the image (${w}×${h}px).`,
       mutated: true,
@@ -1345,13 +1362,23 @@ const NEW_PLAIN_TEXT: Readonly<Record<string, string>> = {
   insert_text_box: 'text',
 }
 
+/**
+ * C04U (R9-03): a normalized clone remembers the call the panel reports back —
+ * the dispatch tag identity must survive input normalization (the adoption
+ * matches on the call object itself).
+ */
+const dispatchCallOf = new WeakMap<AgentToolCall, AgentToolCall>()
+
 /** The call with a line break the model escaped twice turned back into one. */
 function withDoubledEscapesUndone(call: AgentToolCall): AgentToolCall {
   const key = NEW_PLAIN_TEXT[call.name]
   const value = key ? call.input[key] : undefined
   if (!key || typeof value !== 'string') return call
   const text = undoDoubledEscapes(value)
-  return text === value ? call : { ...call, input: { ...call.input, [key]: text } }
+  if (text === value) return call
+  const normalized: AgentToolCall = { ...call, input: { ...call.input, [key]: text } }
+  dispatchCallOf.set(normalized, call)
+  return normalized
 }
 
 export function executeTool(
@@ -1398,6 +1425,19 @@ export function executeTool(
     return refused ? { ...exec, isError: true, output: refused } : exec
   }
   return result instanceof Promise ? result.then(settleOdt) : settleOdt(result)
+}
+
+/**
+ * C04U (r9, 안2): the dispatch binding for one tool call's own mutation
+ * segments. The external bridge's requests (`id: 'mcp'`) are the `mcp`
+ * surface; every other caller is the in-app agent's `builtin` surface. The
+ * adoption matches on the call object itself.
+ */
+function dispatchTagOf(call: AgentToolCall): OwnDispatchTag {
+  // C04U (R9-03): the ORIGINAL call is the identity — a normalized clone tags
+  // as the call object the panel reports back at the tool boundary
+  const original = dispatchCallOf.get(call) ?? call
+  return { surface: original.id === 'mcp' ? 'mcp' : 'builtin', call: original }
 }
 
 function executeToolUnguarded(
@@ -1455,25 +1495,42 @@ function executeToolUnguarded(
   // SPEC r7 지적 5: every result leaving a capability entry is stamped as a
   // capability result, so downstream verdicts are structural (`isError`) and
   // never re-derived from display text.
-  const stampCapability = (exec: ToolExecution): ToolExecution => ({ ...exec, capabilityResult: true })
+  const stampCapability = (exec: ToolExecution): ToolExecution => ({
+    ...exec,
+    capabilityResult: true,
+  })
   if (isCollaborationCapabilityOp(call.name)) {
     const stale = collaborationStaleRefusal(editor, call)
     if (stale) return stampCapability(stale)
-    return runCollaborationCapabilityTool(editor, call, capabilityCtx).then(settle).then(stampCapability)
+    return runCollaborationCapabilityTool(editor, call, capabilityCtx)
+      .then(settle)
+      .then(stampCapability)
   }
   if (
     call.name === 'apply_ops' &&
     Array.isArray(call.input.ops) &&
-    (call.input.ops as unknown[]).some((op) => isCollaborationCapabilityOp((op as { op?: unknown })?.op))
+    (call.input.ops as unknown[]).some((op) =>
+      isCollaborationCapabilityOp((op as { op?: unknown })?.op),
+    )
   ) {
     const stale = collaborationStaleRefusal(editor, call)
     if (stale) return stampCapability(stale)
-    return runCollaborationCapabilityBatch(editor, call, numIds, track, scope, extras, capabilityCtx)
+    return runCollaborationCapabilityBatch(
+      editor,
+      call,
+      numIds,
+      track,
+      scope,
+      extras,
+      capabilityCtx,
+    )
       .then(settle)
       .then(stampCapability)
   }
   return settle(
-    executeSyncTool(editor, call, numIds, track, scope, comments, hf, pageSetup, extras, notes),
+    runAsOwnDispatch(dispatchTagOf(call), () =>
+      executeSyncTool(editor, call, numIds, track, scope, comments, hf, pageSetup, extras, notes),
+    ),
   )
 }
 
@@ -1560,22 +1617,27 @@ const COLLABORATION_CAPABILITIES = new Map<string, CollaborationCapabilityDef>()
 const CLI_ONLY_DOCS_OPS = ['wrap_content_control', 'unwrap_content_control'] as const
 
 function reservedCapabilityNameRefusal(name: string): string | null {
-  const reserved = new Set<string>([...AGENT_TOOLS.map((tool) => tool.name), ...opNames(), ...CLI_ONLY_DOCS_OPS])
+  const reserved = new Set<string>([
+    ...AGENT_TOOLS.map((tool) => tool.name),
+    ...opNames(),
+    ...CLI_ONLY_DOCS_OPS,
+  ])
   return reserved.has(name)
     ? `collaboration capability "${name}": the name already belongs to an existing tool or operation (built-in tool, op catalog or CLI-only docs op) and must not shadow it`
     : null
 }
 
 /** The C01 build-gate input: the only registration entry. Duplicate names are refused. */
-export function registerCollaborationCapabilities(defs: readonly CollaborationCapabilityDef[]): void {
+export function registerCollaborationCapabilities(
+  defs: readonly CollaborationCapabilityDef[],
+): void {
   for (const def of defs) {
     if (!def || typeof def.name !== 'string' || !def.name)
       throw new Error('collaboration capability: name is required')
     const reservedProblem = reservedCapabilityNameRefusal(def.name)
     if (reservedProblem) throw new Error(reservedProblem)
     const schemaProblem = collaborationSchemaRangeRefusal(def.inputSchema)
-    if (schemaProblem)
-      throw new Error(`collaboration capability "${def.name}": ${schemaProblem}`)
+    if (schemaProblem) throw new Error(`collaboration capability "${def.name}": ${schemaProblem}`)
     // reserved transport property (SPEC r4): the CLI docs-ops generator uses
     // the input property name `op` as the operation discriminator and would
     // silently rewrite a declared `op` input property — one definition's input
@@ -1693,7 +1755,9 @@ const PROP_LEVEL_KEYS = [
 ]
 const PROP_TYPES = ['string', 'number', 'boolean', 'array', 'object']
 
-function collaborationSchemaRangeRefusal(schema: Record<string, unknown> | undefined): string | null {
+function collaborationSchemaRangeRefusal(
+  schema: Record<string, unknown> | undefined,
+): string | null {
   if (!schema || typeof schema !== 'object') return 'inputSchema must be an object schema'
   for (const key of Object.keys(schema)) {
     if (!SCHEMA_LEVEL_KEYS.includes(key)) return `unsupported schema constraint "${key}"`
@@ -1704,19 +1768,24 @@ function collaborationSchemaRangeRefusal(schema: Record<string, unknown> | undef
     if (!prop || typeof prop !== 'object' || Array.isArray(prop))
       return `inputSchema property "${key}" must be a schema object`
     for (const kw of Object.keys(prop)) {
-      if (!PROP_LEVEL_KEYS.includes(kw)) return `unsupported schema constraint "${kw}" (property "${key}")`
+      if (!PROP_LEVEL_KEYS.includes(kw))
+        return `unsupported schema constraint "${kw}" (property "${key}")`
     }
     if (!PROP_TYPES.includes(prop.type as string))
       return `inputSchema property "${key}" must declare a supported type`
     if (
-      (typeof prop.minLength === 'number' && (!Number.isInteger(prop.minLength) || prop.minLength < 0)) ||
-      (typeof prop.maxLength === 'number' && (!Number.isInteger(prop.maxLength) || prop.maxLength < 0)) ||
-      (typeof prop.minItems === 'number' && (!Number.isInteger(prop.minItems) || prop.minItems < 0)) ||
+      (typeof prop.minLength === 'number' &&
+        (!Number.isInteger(prop.minLength) || prop.minLength < 0)) ||
+      (typeof prop.maxLength === 'number' &&
+        (!Number.isInteger(prop.maxLength) || prop.maxLength < 0)) ||
+      (typeof prop.minItems === 'number' &&
+        (!Number.isInteger(prop.minItems) || prop.minItems < 0)) ||
       (typeof prop.maxItems === 'number' && (!Number.isInteger(prop.maxItems) || prop.maxItems < 0))
     )
       return `inputSchema property "${key}": length/item constraints must be non-negative integers`
     if (prop.pattern !== undefined) {
-      if (typeof prop.pattern !== 'string') return `inputSchema property "${key}": pattern must be a string`
+      if (typeof prop.pattern !== 'string')
+        return `inputSchema property "${key}": pattern must be a string`
       try {
         new RegExp(prop.pattern)
       } catch {
@@ -1748,7 +1817,8 @@ function collaborationSchemaRangeRefusal(schema: Record<string, unknown> | undef
     }
   }
   for (const key of (schema.required ?? []) as unknown[]) {
-    if (typeof key !== 'string' || !(key in props)) return 'inputSchema "required" must name declared properties'
+    if (typeof key !== 'string' || !(key in props))
+      return 'inputSchema "required" must name declared properties'
   }
   return null
 }
@@ -1920,7 +1990,8 @@ export async function runCollaborationCapability(
   // covered even without going through an entry — a direct call with invalid
   // input must be refused before def.run is entered);
   // execution REQUIRES the target document format
-  if (!env.context?.format) throw new Error('cannot determine the target document format for this capability call')
+  if (!env.context?.format)
+    throw new Error('cannot determine the target document format for this capability call')
   const refusal = collaborationCapabilityRefusal(name, env.context)
   if (refusal) throw new Error(refusal)
   const def = collaborationCatalog().get(name)
@@ -1945,12 +2016,16 @@ async function runCollaborationCapabilityTool(
   // determine it (the undeclared cli-mcp seam) refuses before editing instead
   // of guessing 'docx' (SPEC r3 지적 1 — a guess let a docx-only capability
   // edit a headless ODT document, PRODUCT_PLAN §1.5 / A4)
-  if (!ctx.format) return fail(call.name, 'cannot determine the target document format for this capability call')
+  if (!ctx.format)
+    return fail(call.name, 'cannot determine the target document format for this capability call')
   try {
-    const result = await runCollaborationCapability(call.name, input, {
-      editor,
-      context: ctx as CapabilityExecutionContext,
-    })
+    // C04U (r9, 안2): the capability's dispatch segments carry the call's tag
+    const result = await runAsOwnDispatch(dispatchTagOf(call), () =>
+      runCollaborationCapability(call.name, input, {
+        editor,
+        context: ctx as CapabilityExecutionContext,
+      }),
+    )
     return {
       output: result.detail ? `${result.summary}\n${result.detail}` : result.summary,
       mutated: result.mutated !== false,
@@ -2021,7 +2096,11 @@ async function runCollaborationCapabilityBatch(
     } else {
       // shared validation + common policy for every capability entry up front,
       // so a refused call rejects the batch before any change
-      const refusal = collaborationCapabilityCheck(seg.name, seg.input, ctx as CapabilityExecutionContext)
+      const refusal = collaborationCapabilityCheck(
+        seg.name,
+        seg.input,
+        ctx as CapabilityExecutionContext,
+      )
       if (refusal) return fail(summary, refusal)
       plan.push(`${seg.name}: valid`)
     }
@@ -2032,7 +2111,8 @@ async function runCollaborationCapabilityBatch(
   // the whole-batch validation so exposure/input refusals keep their own
   // texts, and before the dry-run answer so a batch that could not run is
   // never reported valid.
-  if (!ctx.format) return fail(summary, 'cannot determine the target document format for this capability call')
+  if (!ctx.format)
+    return fail(summary, 'cannot determine the target document format for this capability call')
   if (dryRun) {
     return {
       output: `Dry run: ${plan.length} op(s) valid, nothing applied.\n${plan.join('\n')}`,
@@ -2045,20 +2125,25 @@ async function runCollaborationCapabilityBatch(
   let featureSummary: string | null = null
   for (const seg of segments) {
     if (seg.kind === 'ops') {
-      const outcome = executeOps(editor, seg.ops, {
-        numIds,
-        track,
-        selection: scope,
-        styles: extras?.styles,
-      })
+      // C04U (r9, 안2): the batch's dispatch segments carry the call's tag
+      const outcome = runAsOwnDispatch(dispatchTagOf(call), () =>
+        executeOps(editor, seg.ops, {
+          numIds,
+          track,
+          selection: scope,
+          styles: extras?.styles,
+        }),
+      )
       if (!outcome.ok) return fail(summary, outcome.error ?? 'op execution failed')
       changed += outcome.results.reduce((sum, r) => sum + r.changed, 0)
       parts.push(outcome.summary)
     } else {
-      const result = await runCollaborationCapability(seg.name, seg.input, {
-        editor,
-        context: ctx as CapabilityExecutionContext,
-      })
+      const result = await runAsOwnDispatch(dispatchTagOf(call), () =>
+        runCollaborationCapability(seg.name, seg.input, {
+          editor,
+          context: ctx as CapabilityExecutionContext,
+        }),
+      )
       if (result.mutated !== false) changed += 1
       // SPEC r6 지적 4: the common result's feature summary / detail / changed
       // survive on this entry too — only the transmission format differs per
@@ -2111,11 +2196,11 @@ async function writeDocument(
         context: str(call.input.context),
         instruction: '',
       },
-      (html) => draft.update(html),
+      (html) => runAsOwnDispatch(dispatchTagOf(call), () => draft.update(html)),
       signal,
     )
   } finally {
-    rendered = draft.finish()
+    rendered = runAsOwnDispatch(dispatchTagOf(call), () => draft.finish())
   }
   if (editor.isDestroyed) return fail(summary, 'the document was closed')
   if (!result.ok || !result.html) {
@@ -2140,15 +2225,18 @@ async function writeDocument(
     )
   // a blank document or an explicit rewrite replaces everything; text the user typed
   // into a formerly blank document while the draft streamed is kept, the content goes into the draft's slot
-  if (
-    position.kind === 'whole' &&
-    (isBlankDocument(editor) || call.input.replaceDocument === true)
-  ) {
-    replaceBlockRange(editor, 0, editor.state.doc.childCount - 1, nodes, track)
-  } else {
-    insertBlocksAfter(editor, draft.indexBefore(), nodes, track)
-  }
-  markDocSeen(editor)
+  // C04U (r9, 안2): the writer's final write is this call's tagged dispatch
+  runAsOwnDispatch(dispatchTagOf(call), () => {
+    if (
+      position.kind === 'whole' &&
+      (isBlankDocument(editor) || call.input.replaceDocument === true)
+    ) {
+      replaceBlockRange(editor, 0, editor.state.doc.childCount - 1, nodes, track)
+    } else {
+      insertBlocksAfter(editor, draft.indexBefore(), nodes, track)
+    }
+    markDocSeen(editor)
+  })
   const note = result.truncated
     ? ' The stream ended early, so the content is INCOMPLETE (the user chose to keep it): the tail is missing. Say so and offer to finish the missing sections with write_document (afterBlockIndex at the end) or insert_content.'
     : ''
