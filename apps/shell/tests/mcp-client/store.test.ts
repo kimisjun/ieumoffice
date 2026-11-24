@@ -19,12 +19,20 @@ import {
 
 /** reversible stand-in for the OS cipher; marks its output so plain text would show */
 const codec = (canSeal = true): McpSecretCodec => ({
-  canSeal: () => canSeal,
+  readiness: () => (canSeal ? 'ready' : 'unavailable'),
   seal: (plain) => `sealed:v1:${Buffer.from([...plain].reverse().join('')).toString('base64')}`,
   open: (sealed) =>
     sealed.startsWith('sealed:v1:')
       ? [...Buffer.from(sealed.slice(10), 'base64').toString()].reverse().join('')
       : null,
+})
+
+/** stand-in for Electron safeStorage: reversible, so plain text would show */
+const storage = (available: boolean, backend?: string): SafeStorageLike => ({
+  isEncryptionAvailable: () => available,
+  encryptString: (plain) => Buffer.from(`enc:${plain}`),
+  decryptString: (sealed) => sealed.toString().slice(4),
+  getSelectedStorageBackend: backend ? () => backend : undefined,
 })
 
 const dirs: string[] = []
@@ -223,6 +231,69 @@ describe('createMcpServersStore', () => {
     expect(again.view().servers[0].secretsMemoryOnly).toBe(false)
   })
 
+  it('an empty profile computes its startup view without touching the keychain and without claiming verified sealing', async () => {
+    const probes = (): never => {
+      throw new Error('the keychain was asked at startup')
+    }
+    const store = createMcpServersStore(
+      tempFile(),
+      safeStorageMcpCodec({ ...storage(true), isEncryptionAvailable: probes }, 'darwin'),
+    )
+    expect(await store.load()).toEqual({ state: 'missing', unreadable: [] })
+    // unproven is not claimed as verified: the warning may show, the keychain is not asked
+    expect(store.view().sealing).toBe(false)
+    expect(store.sealing()).toBe(false)
+  })
+
+  it('macOS: an actual successful seal verifies the PC and the warning clears', async () => {
+    const path = tempFile()
+    const store = createMcpServersStore(path, safeStorageMcpCodec(storage(true), 'darwin'))
+    await store.load()
+    expect(store.view().sealing).toBe(false) // before any actual seal: unproven
+    await store.update((f) => ({ ...f, servers: [remote()] }))
+    // the explicit save really happened — sealed on disk, nothing plain
+    const text = readFileSync(path, 'utf8')
+    expect(text).not.toContain('secret-key-1234')
+    expect(JSON.parse(text).servers[0].headers.Authorization).toMatch(/^sealed:v1:/)
+    expect(store.view().sealing).toBe(true) // evidence from the actual seal
+  })
+
+  it('macOS: a real seal failure warns truthfully, stays fail-closed, and is not retried', async () => {
+    const path = tempFile()
+    let prompts = 0
+    const locked: SafeStorageLike = {
+      isEncryptionAvailable: () => {
+        throw new Error('the keychain was asked')
+      },
+      encryptString: () => {
+        prompts += 1
+        throw new Error('keychain locked')
+      },
+      decryptString: () => {
+        throw new Error('keychain locked')
+      },
+    }
+    const store = createMcpServersStore(path, safeStorageMcpCodec(locked, 'darwin'))
+    await store.load()
+    await store.update((f) => ({ ...f, servers: [remote(), local()] }))
+
+    // fail-closed preserved: nothing plain on disk, values live only in this run
+    const text = readFileSync(path, 'utf8')
+    for (const secret of ['secret-key-1234', 'blue-team', 'client-secret-9876', '"a":"tok"', 'env-secret-5555']) {
+      expect(text).not.toContain(secret)
+    }
+    expect(store.get().servers[0].headers.Authorization).toBe('Bearer secret-key-1234')
+    expect(store.view().servers[0].secretsMemoryOnly).toBe(true)
+
+    // truthful warning: not claimed verified, and the failure is latched
+    expect(store.view().sealing).toBe(false)
+    expect(prompts).toBe(1) // one real attempt — not one prompt per secret
+
+    await store.update((f) => ({ ...f, servers: [remote(), local()] }))
+    expect(prompts).toBe(1) // latched: a locked keychain is not asked again
+    expect(store.view().sealing).toBe(false)
+  })
+
   it('opens a value sealed elsewhere as empty and reports it', async () => {
     const path = tempFile()
     const store = createMcpServersStore(path, codec())
@@ -340,19 +411,71 @@ describe('secretView', () => {
 })
 
 describe('safeStorageMcpCodec', () => {
-  const storage = (available: boolean, backend?: string): SafeStorageLike => ({
-    isEncryptionAvailable: () => available,
-    encryptString: (plain) => Buffer.from(`enc:${plain}`),
-    decryptString: (sealed) => sealed.toString().slice(4),
-    getSelectedStorageBackend: backend ? () => backend : undefined,
+  it('follows the Drive vault rule for what counts as protected', () => {
+    expect(safeStorageMcpCodec(storage(true), 'win32').readiness()).toBe('ready')
+    expect(safeStorageMcpCodec(storage(true, 'gnome_libsecret'), 'linux').readiness()).toBe('ready')
+    expect(safeStorageMcpCodec(storage(true, 'basic_text'), 'linux').readiness()).toBe('unavailable')
+    expect(safeStorageMcpCodec(storage(false), 'win32').readiness()).toBe('unavailable')
   })
 
-  it('follows the Drive vault rule for when sealing counts', () => {
-    expect(safeStorageMcpCodec(storage(true), 'win32').canSeal()).toBe(true)
-    expect(safeStorageMcpCodec(storage(true), 'darwin').canSeal()).toBe(true)
-    expect(safeStorageMcpCodec(storage(true, 'gnome_libsecret'), 'linux').canSeal()).toBe(true)
-    expect(safeStorageMcpCodec(storage(true, 'basic_text'), 'linux').canSeal()).toBe(false)
-    expect(safeStorageMcpCodec(storage(false), 'win32').canSeal()).toBe(false)
+  it('macOS claims nothing verified without touching the keychain', () => {
+    // The store's view asks readiness at startup (an empty profile has no
+    // servers and no secrets), and on macOS `isEncryptionAvailable` is no
+    // passive probe: its first call loads or creates the "Chromium Safe
+    // Storage" keychain item, which with no usable keychain prompts and blocks
+    // the main thread. macOS starts `unknown` — distinct from both `ready` and
+    // `unavailable`: ready is earned by an actual seal or open, never claimed
+    // from the platform alone.
+    const probes = (): never => {
+      throw new Error('the keychain was asked whether secrets could be sealed')
+    }
+    const c = safeStorageMcpCodec({ ...storage(true), isEncryptionAvailable: probes }, 'darwin')
+    expect(c.readiness()).toBe('unknown')
+  })
+
+  it('macOS becomes ready only through an actual seal or open', () => {
+    const sealed = safeStorageMcpCodec(storage(true), 'darwin')
+    expect(sealed.readiness()).toBe('unknown')
+    expect(sealed.seal('value')).toMatch(/^sealed:v1:/)
+    expect(sealed.readiness()).toBe('ready')
+
+    const opened = safeStorageMcpCodec(storage(true), 'darwin')
+    expect(opened.readiness()).toBe('unknown')
+    expect(opened.open(`sealed:v1:${Buffer.from('enc:value').toString('base64')}`)).toBe('value')
+    expect(opened.readiness()).toBe('ready')
+  })
+
+  it('macOS latches unavailable after a real seal failure and recovers on later real evidence', () => {
+    const c = safeStorageMcpCodec(
+      {
+        ...storage(true),
+        encryptString: () => {
+          throw new Error('keychain locked')
+        },
+      },
+      'darwin',
+    )
+    expect(() => c.seal('value')).toThrow()
+    expect(c.readiness()).toBe('unavailable')
+    // a later real open proves the key works again — evidence wins over the latch
+    expect(c.open(`sealed:v1:${Buffer.from('enc:value').toString('base64')}`)).toBe('value')
+    expect(c.readiness()).toBe('ready')
+  })
+
+  it('a value sealed by another PC says nothing about this PC', () => {
+    const c = safeStorageMcpCodec(
+      {
+        ...storage(true),
+        decryptString: () => {
+          throw new Error('other user')
+        },
+      },
+      'darwin',
+    )
+    expect(c.open('sealed:v1:AAAA')).toBeNull()
+    // not latched: a foreign value is not a failure of this PC, and sealed
+    // profiles must keep loading exactly as before
+    expect(c.readiness()).toBe('unknown')
   })
 
   it('seals with the shared prefix and opens it back', () => {

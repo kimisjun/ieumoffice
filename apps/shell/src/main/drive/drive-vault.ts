@@ -9,21 +9,48 @@ import { atomicWriteFile } from '../atomic-write'
  * Electron.
  */
 export interface SecretCipher {
+  /** whether a seal is worth attempting at all (see `driveTokenSeals`) */
   available(): boolean
   encrypt(text: string): Buffer
   decrypt(bytes: Buffer): string
 }
 
 /**
- * Whether safeStorage really protects the Drive token here. Windows (DPAPI)
- * and macOS (the keychain) do. On Linux without a keyring Chromium reports
- * encryption as available but uses `basic_text`, a key built into the
- * program, so the token would only look sealed: that counts as no encryption.
+ * What is actually known about whether safeStorage really protects a sealed
+ * value here.
  */
-export function driveTokenSeals(storage: SafeStorageLike, platform: NodeJS.Platform): boolean {
-  if (!storage.isEncryptionAvailable()) return false
-  if (platform === 'linux') return linuxKeyringSeals(storage)
-  return true
+export type SealReadiness =
+  /** a real seal or open succeeded here, or this platform's passive probe says yes */
+  | 'ready'
+  /** nothing has shown either way yet — macOS before the first real seal or open */
+  | 'unknown'
+  /** this PC does not protect sealed values: the passive probe says no, or a real seal failed */
+  | 'unavailable'
+
+/**
+ * What is known about whether safeStorage really protects the Drive token
+ * here. Windows (DPAPI) and macOS (the keychain) do. On Linux without a keyring
+ * Chromium reports encryption as available but uses `basic_text`, a key built
+ * into the program, so the token would only look sealed: that counts as no
+ * encryption.
+ *
+ * macOS answers `unknown` without asking safeStorage: on macOS
+ * `isEncryptionAvailable` is not a passive check but loads or creates the
+ * "Chromium Safe Storage" keychain item on its first call (OSCryptImpl::
+ * IsEncryptionAvailable → GetEncryptionKey → KeychainPassword), which with no
+ * usable keychain prompts and blocks the main thread. `unknown` is not `ready`
+ * — readiness on macOS is earned by an actual successful seal or open (the key
+ * is initialized when a token is actually sealed or opened), never assumed from
+ * the platform alone; `safeStorageMcpCodec` records that evidence. A screen
+ * must not report `unknown` as verified usable; sealing attempts still go ahead
+ * while it is only `unknown`, so an ordinary explicit save on a healthy Mac
+ * works exactly as before.
+ */
+export function driveTokenSeals(storage: SafeStorageLike, platform: NodeJS.Platform): SealReadiness {
+  if (platform === 'darwin') return 'unknown'
+  if (!storage.isEncryptionAvailable()) return 'unavailable'
+  if (platform === 'linux') return linuxKeyringSeals(storage) ? 'ready' : 'unavailable'
+  return 'ready'
 }
 
 interface VaultFile {

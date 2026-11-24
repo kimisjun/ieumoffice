@@ -1,6 +1,6 @@
 import { SEALED_PREFIX, isSealedSecret } from '@genoffice/ai-provider'
 import type { SafeStorageLike } from '../ai-secrets'
-import { driveTokenSeals } from '../drive/drive-vault'
+import { driveTokenSeals, type SealReadiness } from '../drive/drive-vault'
 import type { McpSecretView } from '../../shared/mcp-servers-api'
 
 /**
@@ -12,9 +12,15 @@ import type { McpSecretView } from '../../shared/mcp-servers-api'
  */
 
 export interface McpSecretCodec {
-  /** whether a value sealed now is really protected (the Drive vault rule) */
-  canSeal(): boolean
-  /** the `sealed:v1:` form; only called when `canSeal()` */
+  /**
+   * What is actually known about whether a value sealed now is really protected
+   * (the Drive vault rule). macOS starts `unknown` and is `ready` only after an
+   * actual successful seal or open here — `unknown` is never claimed as
+   * verified usable — and a real seal failure latches `unavailable` (a truthful
+   * warning, and no repeated keychain prompts).
+   */
+  readiness(): SealReadiness
+  /** the `sealed:v1:` form; only called while `readiness()` is not `unavailable` */
   seal(plain: string): string
   /** the plain value, or null when it cannot be opened here */
   open(sealed: string): string | null
@@ -25,20 +31,44 @@ export interface McpSecretCodec {
  * (DPAPI) and macOS (the keychain) seal; Linux only with a real keyring, since
  * `basic_text` would only look sealed. Unlike `ai-settings.json`, macOS seals
  * here: no terminal command reads this file.
+ *
+ * What actual sealing and opening have shown is remembered for this run: macOS
+ * starts `unknown` because asking safeStorage (even `isEncryptionAvailable`)
+ * loads or creates the "Chromium Safe Storage" keychain item and can prompt and
+ * block, so readiness must come from real use. A real seal marks `ready`; the
+ * first real seal failure latches `unavailable`, so `seal` stops touching the
+ * keychain (one prompt, not one per secret) while unsealable values keep their
+ * fail-closed memory-only handling. A value that fails to open is often just
+ * sealed by another account or PC, so that says nothing about this PC; a real
+ * open that succeeds is evidence and marks `ready` again.
  */
 export function safeStorageMcpCodec(
   storage: SafeStorageLike,
   platform: NodeJS.Platform = process.platform,
 ): McpSecretCodec {
+  let shown: 'ready' | 'unavailable' | null = null
+  const readiness = (): SealReadiness => shown ?? driveTokenSeals(storage, platform)
   return {
-    canSeal: () => driveTokenSeals(storage, platform),
-    seal: (plain) => SEALED_PREFIX + storage.encryptString(plain).toString('base64'),
+    readiness,
+    seal: (plain) => {
+      if (shown === 'unavailable') throw new Error('this PC does not protect sealed values')
+      try {
+        const sealed = SEALED_PREFIX + storage.encryptString(plain).toString('base64')
+        shown = 'ready'
+        return sealed
+      } catch (e) {
+        shown = 'unavailable'
+        throw e
+      }
+    },
     open: (sealed) => {
       if (!isSealedSecret(sealed) || !storage.isEncryptionAvailable()) return null
       try {
-        return storage.decryptString(Buffer.from(sealed.slice(SEALED_PREFIX.length), 'base64'))
+        const plain = storage.decryptString(Buffer.from(sealed.slice(SEALED_PREFIX.length), 'base64'))
+        shown = 'ready'
+        return plain
       } catch {
-        // sealed by another account or PC
+        // sealed by another account or PC — no evidence either way
         return null
       }
     },
@@ -84,16 +114,20 @@ export function mapServerSecrets<T extends McpSecretFields>(
 /**
  * The form written to the file: each non-empty value sealed, or left empty
  * when this PC cannot seal (`memoryOnly` names those, for the card's notice).
+ * A seal is attempted while readiness is only `unknown` (macOS before its
+ * first real seal), so an ordinary explicit save is never prevented; only
+ * `unavailable` stops the attempt, and a seal that throws is caught the same
+ * way — an unsealable value is never written plain.
  */
 export function sealServerSecrets<T extends McpSecretFields>(
   server: T,
   codec: McpSecretCodec,
 ): { server: T; memoryOnly: McpSecretRef[] } {
   const memoryOnly: McpSecretRef[] = []
-  const canSeal = codec.canSeal()
+  const worthSealing = codec.readiness() !== 'unavailable'
   const sealed = mapServerSecrets(server, (value, ref) => {
     if (value === '' || isSealedSecret(value)) return value
-    if (canSeal) {
+    if (worthSealing) {
       try {
         return codec.seal(value)
       } catch {

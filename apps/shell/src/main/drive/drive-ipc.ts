@@ -110,7 +110,7 @@ export function registerDriveIpc(deps: DriveIpcDeps): DriveService {
   const connection = new DriveConnection({
     client: buildGoogleClient(),
     vault: createDriveVault(join(deps.userData(), 'google-drive.json'), {
-      available: () => driveTokenSeals(safeStorage, process.platform),
+      available: () => driveTokenSeals(safeStorage, process.platform) !== 'unavailable',
       encrypt: (text) => safeStorage.encryptString(text),
       decrypt: (bytes) => safeStorage.decryptString(bytes),
     }),

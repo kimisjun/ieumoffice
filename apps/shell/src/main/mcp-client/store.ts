@@ -280,7 +280,7 @@ export interface McpServersStore {
   update(change: (file: McpServersFile) => McpServersFile | void): Promise<McpServersFile>
   /** drop a server and every secret it held (4.9); false when there was none */
   removeServer(id: string): Promise<boolean>
-  /** whether this PC seals secrets now */
+  /** whether sealing here is verified to protect secrets (macOS: only after a real seal or open) */
   sealing(): boolean
   /** what a screen may see */
   view(): McpServersView
@@ -403,9 +403,11 @@ export function createMcpServersStore(filePath: string, codec: McpSecretCodec): 
         await write({ ...state, servers: state.servers.filter((s) => s.id !== id) })
         return true
       }),
-    sealing: () => codec.canSeal(),
+    sealing: () => codec.readiness() === 'ready',
     view: () => ({
-      sealing: codec.canSeal(),
+      // `unknown` (macOS before a real seal or open) is not claimed as verified
+      // usable: the card's conservative warning shows until sealing is proven
+      sealing: codec.readiness() === 'ready',
       runtimes: copy(state.runtimes),
       servers: state.servers.map(serverView),
     }),

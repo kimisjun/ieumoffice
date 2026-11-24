@@ -52,6 +52,11 @@ export function linuxKeyringSeals(storage: SafeStorageLike): boolean {
 
 /** Whether this platform seals at all, apart from the key being ready */
 export function platformSeals(storage: SafeStorageLike, platform: NodeJS.Platform): boolean {
+  // macOS keeps these values plain (decision 0063), so the answer never needs
+  // safeStorage — and on macOS `isEncryptionAvailable` is not a passive check
+  // but loads or creates the "Chromium Safe Storage" keychain item on its first
+  // call, which with no usable keychain prompts and blocks the main thread.
+  if (platform === 'darwin') return false
   if (!storage.isEncryptionAvailable()) return false
   if (platform === 'win32') return true
   if (platform === 'linux') return linuxKeyringSeals(storage)

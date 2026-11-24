@@ -256,7 +256,7 @@ describe('remote MCP sign-in', () => {
 
 describe('storeOAuthAccess', () => {
   const codec: McpSecretCodec = {
-    canSeal: () => true,
+    readiness: () => 'ready',
     seal: (plain) => `sealed:v1:${Buffer.from(plain).toString('base64')}`,
     open: (sealed) =>
       sealed.startsWith('sealed:v1:') ? Buffer.from(sealed.slice(10), 'base64').toString() : null,

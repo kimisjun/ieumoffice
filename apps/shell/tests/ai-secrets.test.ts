@@ -9,6 +9,7 @@ import {
   MAX_REVEAL_VALUES,
   fileSearchHoldsPlainKeys,
   openFileSearchKeys,
+  platformSeals,
   sealFileSearchKeys,
   holdsPlainSecrets,
   REVEAL_REQUEST_ENV,
@@ -66,6 +67,24 @@ describe('safeStorageCodec', () => {
     expect(safeStorageCodec(fakeStorage(false), 'win32').seal('sk')).toBeNull()
     expect(safeStorageCodec(fakeStorage(), 'darwin').open(sealed)).toBe('sk')
     expect(safeStorageCodec(fakeStorage(false), 'win32').open(sealed)).toBeNull()
+  })
+
+  it('macOS says no without asking the keychain whether it could seal', () => {
+    // On macOS `isEncryptionAvailable` is no passive probe: its first call loads
+    // or creates the "Chromium Safe Storage" keychain item, and with no usable
+    // keychain that call prompts and blocks the main thread. macOS never seals
+    // these values anyway (decision 0063), so the answer must not touch it.
+    const probes = vi.fn(() => {
+      throw new Error('the keychain was asked whether it could seal')
+    })
+    const storage: SafeStorageLike = {
+      isEncryptionAvailable: probes,
+      encryptString: fakeStorage().encryptString,
+      decryptString: fakeStorage().decryptString,
+    }
+    expect(platformSeals(storage, 'darwin')).toBe(false)
+    expect(safeStorageCodec(storage, 'darwin').seal('sk')).toBeNull()
+    expect(probes).not.toHaveBeenCalled()
   })
 })
 
