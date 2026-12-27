@@ -281,6 +281,7 @@ import { planSlideDuplicates, planSlideMoves } from '../shared/slide-selection'
 import { tm } from './i18n-main'
 import { tiffToPng } from './tiff-decode'
 import {
+  aiRestoreBlocked,
   attachedIds,
   editorAttachedIds,
   beginHistoryBatch,
@@ -300,6 +301,7 @@ import {
   readSlideMedia,
   rebuildSlideWithReparse,
   registerAiSnapshot,
+  registerChangeReceipt,
   restoreAiSnapshot,
   restoreSnapshot,
   settleStaleHistoryBatch,
@@ -313,6 +315,7 @@ import {
   windowRefs,
   type OpLogEntry,
   type Session,
+  type WorkUnitSource,
 } from './session-state'
 import { registerAiIpc, registerSlidesOnlyAiIpc } from './ai-ipc'
 import { followTemplateSelection, inheritTemplateSelection } from './template-selection-ipc'
@@ -1374,8 +1377,18 @@ function journaledTxn(
  * identical): raw ops arrive as one transaction. The registry validates (guided
  * errors), the executor owns atomicity/rollback/journal; dry-run rehearses the
  * plan without touching the deck or its history.
+ *
+ * `workUnit` is explicit trusted local input: only a caller that names the
+ * provenance marks the transaction as AI work. The surface is shared with human
+ * actions (the redact dialog rides it), so "not a history batch" alone never
+ * makes a work unit — and with upstream (bridge) wiring absent there is no
+ * unproved seam that may claim one.
  */
-export function applySessionTxn(session: Session, req: ApplyTxnOp): ApplyTxnResult | null {
+export function applySessionTxn(
+  session: Session,
+  req: ApplyTxnOp,
+  workUnit?: { source: WorkUnitSource },
+): ApplyTxnResult | null {
   const ops = Array.isArray(req?.ops) ? (req.ops as Parameters<typeof runTxn>[1]['ops']) : []
   if (ops.length === 0 || ops.length > 50) {
     return {
@@ -1404,10 +1417,20 @@ export function applySessionTxn(session: Session, req: ApplyTxnOp): ApplyTxnResu
     return { applied: false, failures: compact(plan.failures) }
   }
   pushHistory(session)
+  const before = session.undoStack.at(-1)!
   const r = journaledTxn(session, 'batch', { ops, isolation })
   if (!r.applied) {
     session.undoStack.pop()
     return { applied: false, failures: compact(r.failures) }
+  }
+  // Work-unit receipt (editor-local): one rollback point + change attribution
+  // per applied work unit that stands alone, and only for explicitly marked
+  // trusted input (`workUnit`) — see the note above. Inside a history batch the
+  // run registers its own run-level snapshot at batch end (existing behavior),
+  // so a batched call adds no receipt of its own. Only applied records are
+  // attributed — per_op skips land in `failures`, never in the receipt.
+  if (workUnit && !session.historyBatch && r.records?.length) {
+    registerChangeReceipt(session, before, { source: workUnit.source, records: r.records })
   }
   // Some ops change only package state (setNotes, a theme commit) and leave no
   // element dirty, so without this the session would still look clean and a
@@ -4853,7 +4876,8 @@ export function registerSlidesIpc(): void {
 
   ipcMain.handle('slides:ai-snapshot-restore', (e, id: number) => {
     const session = sessions.get(e.sender.id)
-    if (!session || session.masterEdit || session.historyBatch) return null
+    // aiRestoreBlocked is the same refusal the work-unit restore path uses
+    if (!session || aiRestoreBlocked(session)) return null
     if (!restoreAiSnapshot(session, id)) return null
     scheduleDeckBroadcast(session)
     return buildAllRenderSlides(session.opened, session.fitWidthPx)

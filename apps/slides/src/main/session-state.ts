@@ -91,6 +91,8 @@ export interface Session {
   }
   /** Rollback points for the AI panel's Snapshots list, keyed by id (one per AI run that edited the deck). */
   aiSnapshots?: Map<number, HistorySnapshot>
+  /** Work-unit change receipts keyed by their native rollback point id (see registerChangeReceipt). */
+  changeReceipts?: Map<number, ChangeReceipt>
   /** Edits that only touch archive entries (notes/comments; element-level dirty cannot detect them), reset after save */
   metaDirty?: boolean
   /** An untitled copy (a skill template's, spec 5.7): its first save asks where instead of using the drafts folder */
@@ -336,29 +338,82 @@ export function carryHistoryForReplacement(
   replacement.redoStack = previous.redoStack
   replacement.historyBatch = previous.historyBatch
   replacement.aiSnapshots = previous.aiSnapshots
+  replacement.changeReceipts = previous.changeReceipts
   scheduleHistoryNotify(replacement)
 }
 
 const MAX_AI_SNAPSHOTS = 20
 let nextAiSnapshotId = 1
 
-/** Register a rollback point (stored as its own copy; `snap` typically also sits on the undo stack). */
+/**
+ * Register a rollback point (stored as its own copy; `snap` typically also sits on the undo stack).
+ * The ring keeps the newest MAX_AI_SNAPSHOTS points: when one is crowded out its
+ * full document copy is dropped (never retained) and its change card settles
+ * 'expired' — the card itself is never deleted (F02).
+ */
 export function registerAiSnapshot(session: Session, snap: HistorySnapshot): number {
   const map = (session.aiSnapshots ??= new Map())
   const id = nextAiSnapshotId++
   map.set(id, cloneSnapshot(snap))
-  while (map.size > MAX_AI_SNAPSHOTS) map.delete(map.keys().next().value as number)
+  while (map.size > MAX_AI_SNAPSHOTS) {
+    const evicted = map.keys().next().value as number
+    map.delete(evicted) // the evicted full document copy goes with the ring entry
+    expireEvictedPoint(session, evicted)
+  }
   return id
+}
+
+/**
+ * A rollback point that leaves the ring takes its document copy with it but
+ * never its change card: the card stays visible and settles 'expired' the moment
+ * its point is evicted (whether crowded out by run-level snapshots or by later
+ * receipt registrations), so the panel shows it as expired instead of losing it.
+ * A card already settled 'reverted' keeps that state — taken back by a restore
+ * and expired are different outcomes and never overwrite each other.
+ *
+ * Residual undo/redo alignment, documented only (user policy unchanged): expiry
+ * touches neither history stack. The undo/redo stacks keep their own copies
+ * under their own MAX_HISTORY policy, so an expired rollback point leaves the
+ * user's undo steps intact, and a plain ⌘Z undo settles no card the way a
+ * restore does. That misalignment is residual and deliberate here.
+ */
+function expireEvictedPoint(session: Session, id: number): void {
+  const receipt = session.changeReceipts?.get(id)
+  if (receipt?.state === 'applied') receipt.state = 'expired'
 }
 
 /** Roll the deck back to a registered AI snapshot; the pre-rollback state becomes one undo step. */
 export function restoreAiSnapshot(session: Session, id: number): boolean {
   const snap = session.aiSnapshots?.get(id)
   if (!snap) return false
+  // Strict ownership of settled points: a receipt that already settled ('reverted'
+  // / 'expired') never replays — even a stale ring entry must not revive content
+  // a restore already took back.
+  const receipt = session.changeReceipts?.get(id)
+  if (receipt && receipt.state !== 'applied') return false
   pushHistory(session)
   restoreSnapshot(session, snap)
   session.aiSnapshots?.delete(id)
+  settleRestoredPoint(session, id)
   return true
+}
+
+/**
+ * Unified restore bookkeeping at the trusted local snapshot seam: whichever
+ * restore entry point (the native `slides:ai-snapshot-restore` handler or
+ * `restoreChangeReceipt`) consumes a rollback point, the same bookkeeping runs —
+ * the restored work unit and every work unit after it are wholly taken back, so
+ * their receipts settle 'reverted' (card state follows the body), and every
+ * later rollback point is superseded: removed from the ring so it can never
+ * replay the taken-back content. Earlier points are untouched: their state is
+ * inside the restored snapshot and stays restorable.
+ */
+function settleRestoredPoint(session: Session, id: number): void {
+  for (const r of session.changeReceipts?.values() ?? []) {
+    if (r.state === 'applied' && r.snapshotId >= id) r.state = 'reverted'
+  }
+  const ring = session.aiSnapshots
+  if (ring) for (const snapId of [...ring.keys()]) if (snapId > id) ring.delete(snapId)
 }
 
 export function restoreSnapshot(session: Session, snap: HistorySnapshot): void {
@@ -379,6 +434,192 @@ export function restoreSnapshot(session: Session, snap: HistorySnapshot): void {
     session.opLog.push({ seq, source: 'reset', ops: [] })
     while (session.opLog.length > OP_LOG_MAX) session.opLog.shift()
   }
+}
+
+// ── Work-unit change receipts (editor-local) ────────────────────────────
+// One receipt per APPLIED work unit that stands alone (outside a history
+// batch): the pre-work-unit snapshot rides the native AI-snapshot contract
+// above, and the receipt attributes what actually changed. Attribution comes
+// from the executor's applied records only — a skipped (per_op) or rejected op
+// never appears here: it failed, so there is nothing to attribute. Work-unit
+// classification itself comes from explicit trusted local input only (the
+// caller names the source — see WorkUnitSource): an arbitrary non-batch
+// transaction — the human redact dialog shares the batch surface — is NOT a
+// work unit, and this slice keeps upstream (bridge) wiring absent, so no
+// unproved seam may mint receipts.
+
+/**
+ * Explicit trusted local provenance of a work unit: the op journal's AI
+ * surfaces minus human `edit` and `reset`. Never inferred from the
+ * transaction's shape — a trusted caller must name it. There is deliberately no
+ * `external` value: attributing work to an outside agent needs a proved
+ * upstream seam, and this editor-local slice leaves that wiring absent — an
+ * arbitrary non-batch transaction or a human redact is never classified as
+ * external.
+ */
+export type WorkUnitSource = Exclude<OpLogEntry['source'], 'reset' | 'edit'>
+
+export interface ChangeReceipt {
+  /** Native rollback point this receipt rides on (registerAiSnapshot id space). */
+  snapshotId: number
+  /** Where the change came from — explicit trusted local input (WorkUnitSource), never inferred. */
+  source: WorkUnitSource
+  /** Only the ops that actually applied, compacted like the transaction result records. */
+  applied: Array<{ op: string; target?: string; created?: string[] }>
+  /** Durable ids of the slides the applied ops touched (stamped at apply time). */
+  slides: string[]
+  /** Journal seq after the work unit's own entries: anything journaled past it is a downstream change. */
+  seq: number
+  /**
+   * 'reverted' once a restore took the work unit back; 'expired' once its
+   * rollback point left the ring (recorded at eviction — the card remains,
+   * visible as expired). Never overwritten across the two.
+   */
+  state: 'applied' | 'reverted' | 'expired'
+}
+
+/**
+ * Pair a native rollback point with one work unit's change receipt. `before` is
+ * the pre-work-unit state (typically the snapshot the transaction's pushHistory
+ * just made); `records` are the executor's applied op records — the receipt
+ * attributes those and nothing else. `source` is explicit trusted local input
+ * (WorkUnitSource): the caller names the provenance, never the transaction's
+ * shape — see the section comment on what may not be classified as a work unit.
+ */
+export function registerChangeReceipt(
+  session: Session,
+  before: HistorySnapshot,
+  work: {
+    source: ChangeReceipt['source']
+    records: Array<{
+      op: {
+        op: string
+        target?: { slide?: unknown; el?: string; part?: string }
+        [k: string]: unknown
+      }
+      slideId?: string
+      created?: string[]
+    }>
+  },
+): ChangeReceipt {
+  const snapshotId = registerAiSnapshot(session, before)
+  const receipt: ChangeReceipt = {
+    snapshotId,
+    source: work.source,
+    applied: work.records.map((rec) => {
+      const t = rec.op.target
+      const where = t ? (t.slide != null ? t.slide : t.part) : undefined
+      return {
+        op: rec.op.op,
+        ...(where != null ? { target: `${where}${t!.el ? `/${t!.el}` : ''}` } : {}),
+        ...(rec.created ? { created: rec.created } : {}),
+      }
+    }),
+    slides: [...new Set(work.records.flatMap((rec) => (rec.slideId ? [rec.slideId] : [])))],
+    seq: session.opSeq ?? 0,
+    state: 'applied',
+  }
+  const map = (session.changeReceipts ??= new Map())
+  map.set(snapshotId, receipt)
+  // Unlike the ring, this map never trims: a card outlives its rollback point as
+  // an 'expired' card (expireEvictedPoint), and deleting it would lose the card
+  // outright (F02). A receipt holds no document copy — just op names and ids —
+  // so keeping it costs nothing next to the snapshot the ring already dropped.
+  return receipt
+}
+
+export interface RestoreWarning {
+  /** Later applied work units the restore also takes back (snapshot ids only grow). */
+  downstream: number[]
+  /** The body moved after this work unit outside those receipts (user edits, undo steps). */
+  changedSince: boolean
+}
+
+/** What happened (or would happen) to one work-unit restore. */
+export type RestoreOutcome = 'restored' | 'already-restored' | 'expired' | 'blocked'
+
+/** Read-only pre-restore view: computed before any mutation, so the caller can warn first. */
+export interface RestorePreview {
+  /** 'restored' = the restore would proceed; anything else is why it would be refused. */
+  outcome: RestoreOutcome
+  /** Present when the restore would proceed: what else it takes back (ADR 0151 cascade). */
+  warning?: RestoreWarning
+}
+
+/**
+ * The native refusal shared with the `slides:ai-snapshot-restore` handler: a
+ * rollback point cannot be consumed while master view holds a part or a run's
+ * history batch is open (the batch would collapse the restore into its own undo
+ * step, and the master part model cannot roll back with snapshots).
+ */
+export function aiRestoreBlocked(session: Session): boolean {
+  return !!session.masterEdit || !!session.historyBatch
+}
+
+/**
+ * Preview one work unit's restore WITHOUT touching anything: whether it would
+ * proceed (and why not), and the downstream effects it would take back. A
+ * restore computes its warning from this before mutating — the warning exists
+ * before the change, never after.
+ */
+export function previewRestoreChangeReceipt(
+  session: Session,
+  snapshotId: number,
+): RestorePreview {
+  if (aiRestoreBlocked(session)) return { outcome: 'blocked' }
+  const receipt = session.changeReceipts?.get(snapshotId)
+  if (receipt?.state === 'reverted') return { outcome: 'already-restored' }
+  // Fail-closed expiry: an applied receipt whose rollback point left the ring
+  // (or an id whose receipt left the ring with it) can never be taken back.
+  if (!receipt || receipt.state === 'expired') return { outcome: 'expired' }
+  if (session.aiSnapshots?.has(snapshotId) !== true) return { outcome: 'expired' }
+  const downstream = [...(session.changeReceipts?.values() ?? [])]
+    .filter((r) => r.state === 'applied' && r.snapshotId > snapshotId)
+    .map((r) => r.snapshotId)
+    .sort((x, y) => x - y)
+  const changedSince = (session.opSeq ?? 0) > receipt.seq
+  const warning = downstream.length > 0 || changedSince ? { downstream, changedSince } : undefined
+  return { outcome: 'restored', ...(warning ? { warning } : {}) }
+}
+
+/**
+ * Take one work unit back through the native snapshot contract (one-shot id,
+ * the pre-restore state becomes one undo step, a `reset` marker in the journal).
+ * ADR 0151 snapshot editors cascade and warn: a restore also takes back every
+ * downstream change, every receipt it took back is marked 'reverted' (card
+ * state follows the body), and the warning is computed read-only BEFORE the
+ * mutation (`previewRestoreChangeReceipt`). A blocked restore (master view /
+ * open history batch — the native refusal) changes no state and no document; a
+ * receipt whose rollback point left the ring fails closed as 'expired' — never
+ * the 'already-restored' of a consumed one. An already-reverted receipt refuses
+ * a second restore. Settlement itself is unified at the seam
+ * (`restoreAiSnapshot` → `settleRestoredPoint`): this path and the native
+ * `slides:ai-snapshot-restore` handler settle identically — the restored and
+ * downstream receipts go 'reverted' and their superseded rollback points leave
+ * the ring, so neither entry point leaves a card unsettled or a snapshot able
+ * to replay taken-back content.
+ */
+export function restoreChangeReceipt(
+  session: Session,
+  snapshotId: number,
+): { restored: boolean; outcome: RestoreOutcome; warning?: RestoreWarning } {
+  const preview = previewRestoreChangeReceipt(session, snapshotId)
+  if (preview.outcome !== 'restored') {
+    // Fail-closed expiry is recorded so the card state follows the body; every
+    // other refusal (including 'blocked') leaves state and document untouched.
+    const receipt = session.changeReceipts?.get(snapshotId)
+    if (preview.outcome === 'expired' && receipt?.state === 'applied') receipt.state = 'expired'
+    return { restored: false, outcome: preview.outcome }
+  }
+  const warning = preview.warning
+  if (!restoreAiSnapshot(session, snapshotId)) {
+    // Defensive: the preview saw the rollback point, so this cannot happen in
+    // one turn — fail closed exactly like a vanished one.
+    const receipt = session.changeReceipts?.get(snapshotId)
+    if (receipt?.state === 'applied') receipt.state = 'expired'
+    return { restored: false, outcome: 'expired' }
+  }
+  return { restored: true, outcome: 'restored', ...(warning ? { warning } : {}) }
 }
 
 /**
