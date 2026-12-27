@@ -96,13 +96,17 @@ import {
   type SelectionScope,
 } from './selection-scope'
 import { createHwpSkill, type HwpChange } from './hwp-skill'
+import { hwpChangeCount, hwpChangeLine } from './run-changes'
 import {
-  hwpChangeCount,
-  hwpChangeLine,
-  revertableIndex,
-  undoOutcome,
-  type HwpRunState,
-} from './run-changes'
+  beginRunRecord,
+  memoRefsFromRead,
+  revertableRunIndex,
+  settleRunRecord,
+  withMemoObservation,
+  type HwpMemoRef,
+  type HwpRunRecord,
+  type HwpUndoAnswer,
+} from './run-record'
 import { MemoApprovalGate, memoApprovalPreview } from './memo-approval'
 import { unfinishedSteps, type RunStep } from './unfinished-steps'
 import { useSubscriptionConnection } from './subscription-client'
@@ -141,18 +145,6 @@ interface ToolActivity {
   output?: string
 }
 
-/**
- * What one run changed in the document. Each item is one step of the editor's
- * undo history, so the run is taken back by undoing that many steps, and only
- * while nothing else has been changed since the run began.
- */
-interface RunChanges {
-  items: HwpChange[]
-  /** the editor's count of changes made by anyone else, read when the run began */
-  foreign: number
-  state: HwpRunState
-}
-
 interface ChatEntry {
   role: 'user' | 'assistant'
   text: string
@@ -165,7 +157,7 @@ interface ChatEntry {
   /** the run failed and this user message was rolled back out of the model context */
   undelivered?: boolean
   tools?: ToolActivity[]
-  changes?: RunChanges
+  changes?: HwpRunRecord
   /** labels of the edits this run left undone, shown under its last reply */
   unfinished?: string[]
   /** attachments this message took from the composer (echoed read-only; a retry sends them again) */
@@ -699,6 +691,8 @@ export function AiPanel({
   const runChangesRef = useRef<HwpChange[]>([])
   /** foreign-change count read when the in-flight run began; null when it could not be read */
   const runForeignRef = useRef<number | null>(null)
+  /** the document's memos read when the in-flight run began: what the run must preserve */
+  const runMemosRef = useRef<readonly HwpMemoRef[] | null>(null)
   /** the user took the previous run back: the model is told with the next message */
   const revertedNoteDueRef = useRef(false)
 
@@ -713,17 +707,14 @@ export function AiPanel({
   }
 
   /** What the finished run changed, for its last reply; absent when it changed nothing. */
-  const takeRunChanges = (): { changes: RunChanges } | Record<string, never> => {
+  const takeRunChanges = (): { changes: HwpRunRecord } | Record<string, never> => {
     const items = runChangesRef.current
     runChangesRef.current = []
     if (items.length === 0) return {}
     // the plugin marked each change on the pages as it made it (and said so)
     setMarksShown(marksOnPageRef.current)
-    const foreign = runForeignRef.current
-    // a run whose starting point is unknown cannot be checked, so it is not offered for undo
-    return {
-      changes: { items, foreign: foreign ?? -1, state: foreign === null ? 'refused' : 'applied' },
-    }
+    // one record per run: its changes, its undo gate, and the memos it must preserve
+    return { changes: beginRunRecord(items, runForeignRef.current, runMemosRef.current) }
   }
 
   /**
@@ -1071,14 +1062,18 @@ export function AiPanel({
     setBusy(true)
     void (async () => {
       try {
-        const [settings, foreign, images] = await Promise.all([
+        const [settings, foreign, images, memos] = await Promise.all([
           window.hwpApi.getAiSettings(),
           bridgeRef.current.foreignChanges().catch(() => null),
           sentAtts.length > 0 ? collectImages(sentAtts) : Promise.resolve([]),
+          bridgeRef.current.listMemos().catch(() => null),
           skillRef.current!.refreshContext(),
         ])
         settingsRef.current = settings
         runForeignRef.current = foreign
+        // an editor without memo support answers supported:false: that is unknown, not an
+        // empty document (memoRefsFromRead keeps the two apart)
+        runMemosRef.current = memoRefsFromRead(memos)
         if (!mountedRef.current) return
         setAiSettings(settings)
         const noted = revertedNoteDueRef.current
@@ -1187,7 +1182,7 @@ export function AiPanel({
   }
 
   // the editor's history is one stack: only the newest run still in the document can be taken back
-  const revertableIdx = revertableIndex(chat.map((entry) => entry.changes?.state))
+  const revertableIdx = revertableRunIndex(chat.map((entry) => entry.changes))
   /** the newest user message: the one the last run (and its skills) belongs to */
   const lastUserIdx = chat.map((entry) => entry.role).lastIndexOf('user')
 
@@ -1195,24 +1190,43 @@ export function AiPanel({
     const changes = chat[idx]?.changes
     if (!changes || changes.state !== 'applied' || idx !== revertableIdx || busy || reverting)
       return
-    const settle = (state: RunChanges['state']): void => {
+    /** Put `record` at this run's entry, only while the entry still holds `expected`. */
+    const put = (record: HwpRunRecord, expected: HwpRunRecord): void => {
       if (!mountedRef.current) return
       setChat((prev) =>
         prev.map((entry, i) =>
-          i === idx && entry.changes ? { ...entry, changes: { ...entry.changes, state } } : entry,
+          i === idx && entry.changes === expected ? { ...entry, changes: record } : entry,
         ),
       )
-      if (state === 'reverted' || state === 'partial') {
+    }
+    setReverting(true)
+    /** The undo answer settles the record on its own; the memo question follows, if at all. */
+    const finish = (answer: HwpUndoAnswer | null): void => {
+      if (!mountedRef.current) return
+      const settled = settleRunRecord(changes, answer)
+      put(settled, changes)
+      if (settled.state === 'reverted' || settled.state === 'partial') {
         revertedNoteDueRef.current = true
         // what they marked was taken back, or moved under them
         clearMarks()
       }
       setReverting(false)
+      // Optional follow-up: what became of the recorded memos. The read is taken after the
+      // undo and counted against the run's start — a stale read answers nothing — and only
+      // an entry still holding the settlement takes the answer (withMemoObservation).
+      void (async () => {
+        const listed = await bridgeRef.current.listMemos().catch(() => null)
+        const foreignNow = await bridgeRef.current.foreignChanges().catch(() => null)
+        const observed = withMemoObservation(settled, memoRefsFromRead(listed), foreignNow)
+        if (observed !== settled) put(observed, settled)
+      })()
     }
-    setReverting(true)
-    bridgeRef.current.undo(changes.items.length, changes.foreign).then(
-      (result) => settle(undoOutcome(result)),
-      () => settle(undoOutcome(null)),
+    // The built-in undo over the editor's own history, gated on the count the editor kept
+    // when the run began. Writes this panel cannot attribute — external writes — are not
+    // wired into it: the counter's own/foreign gap is noted in run-record.ts.
+    void bridgeRef.current.undo(changes.items.length, changes.foreign).then(
+      (result) => finish(result),
+      () => finish(null),
     )
   }
 
