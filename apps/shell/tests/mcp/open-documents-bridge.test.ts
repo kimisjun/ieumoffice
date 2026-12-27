@@ -519,7 +519,22 @@ describe('open_documents target binding support (C02)', () => {
       kind: 'docs',
       title: 'one.docx',
     } as never)) as { revision?: unknown }
-    expect(runCommand).toHaveBeenCalledWith(7, 'read_document', {})
+    // no attribution given: none is conveyed (never invented)
+    expect(runCommand).toHaveBeenCalledWith(7, 'read_document', {}, undefined)
     expect(state.revision).toBe(6)
+  })
+
+  it('relays the call attribution through a docs read to the command message seam', async () => {
+    const runCommand = vi.fn(async () => ({ text: 'live', revision: 6 }))
+    const { deps } = await controlWith([tab({ id: 'd1', kind: 'docs', title: 'one.docx' })], {
+      docs: { openBlankTab: () => 7, runCommand },
+    })
+    const control = createOpenDocumentsControl(deps)
+    await control.read({ id: 'd1', kind: 'docs', title: 'one.docx' } as never, {
+      connectionId: 'conn-alpha',
+    })
+    // U02 read-success wiring: the authoritative identity reaches the docs
+    // bridge, which stamps it on the message to the renderer
+    expect(runCommand).toHaveBeenCalledWith(7, 'read_document', {}, { connectionId: 'conn-alpha' })
   })
 })

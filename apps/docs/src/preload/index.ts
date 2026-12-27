@@ -207,6 +207,12 @@ const api: DesktopApi = {
     ipcRenderer.on('docs:mcp-command', listener)
     return () => ipcRenderer.removeListener('docs:mcp-command', listener)
   },
+  onMcpConnectionEnd: (handler) => {
+    const listener = (_event: IpcRendererEvent, message: Parameters<typeof handler>[0]) =>
+      handler(message)
+    ipcRenderer.on('docs:mcp-connection-end', listener)
+    return () => ipcRenderer.removeListener('docs:mcp-connection-end', listener)
+  },
   reportMcpResult: (result) => ipcRenderer.send('docs:mcp-result', result),
   signalMcpReady: () => ipcRenderer.send('docs:mcp-ready'),
   getRecentFiles: () => ipcRenderer.invoke('docs:recent'),

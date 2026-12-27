@@ -6,7 +6,7 @@ import {
   resolveOpenDocumentOfFamily,
   type TargetBindingRegistry,
 } from './tools/open-documents-tools'
-import type { DocsControl } from './tools/document-tools'
+import type { DocsControl, CommandAttribution } from './tools/document-tools'
 import type { SlidesControl } from './tools/slides-tools'
 import type { SheetsControl } from './tools/sheets-tools'
 import type { EditorFamily } from './tools/formats'
@@ -231,11 +231,19 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
     }
   }
 
-  const readDocument = async (tab: OpenDocumentTab): Promise<unknown> => {
+  const readDocument = async (
+    tab: OpenDocumentTab,
+    attribution?: CommandAttribution,
+  ): Promise<unknown> => {
     switch (tab.kind) {
       case 'docs': {
         if (!deps.docs) throw new Error('the Word editor is unavailable in this build')
-        return deps.docs.runCommand((await requireContents(tab, deps)).id, 'read_document', {})
+        return deps.docs.runCommand(
+          (await requireContents(tab, deps)).id,
+          'read_document',
+          {},
+          attribution,
+        )
       }
       case 'sheets': {
         if (!deps.sheets) throw new Error('the spreadsheet editor is unavailable in this build')

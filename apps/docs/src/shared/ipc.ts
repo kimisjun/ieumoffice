@@ -346,12 +346,7 @@ export type McpEditorCommand =
  * - `cancelled`: abandoned (`runEnd: 'cancel'` or the bridge going away)
  */
 export type McpRunState =
-  | 'started'
-  | 'changed'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | 'partially-applied'
+  'started' | 'changed' | 'completed' | 'failed' | 'cancelled' | 'partially-applied'
 
 /** C03: how one request is attributed to its work, document and calling party */
 export interface McpRunSummary {
@@ -411,6 +406,19 @@ export interface McpCommandResult {
   error?: string
   /** C03: work attribution, reported on success and failure alike */
   run?: McpRunSummary
+}
+
+/**
+ * U02 (connection-end wiring): one MCP session's ACTUAL close, relayed by the
+ * shell (`docs:mcp-connection-end`) with the authoritative connection identity
+ * it was issued. This is the per-session terminal fact the agent dock uses to
+ * end that connection's live presence (its history stays). `reason` is
+ * `'disconnect'` for every close observed today (`'expiry'` is reserved: no
+ * transport reports expiry yet).
+ */
+export interface McpConnectionEndMessage {
+  connectionId: string
+  reason: 'disconnect' | 'expiry'
 }
 
 export interface McpSaveResult {
@@ -715,6 +723,11 @@ export interface DesktopApi {
   }): Promise<Uint8Array | null>
   /** MCP bridge: receive an editor command pushed by the shell main process */
   onMcpCommand(handler: (message: McpCommandMessage) => void): () => void
+  /**
+   * U02: receive one MCP session's actual close pushed by the shell main
+   * process (per-session terminal relay). Absent on older preloads.
+   */
+  onMcpConnectionEnd?(handler: (message: McpConnectionEndMessage) => void): () => void
   /** MCP bridge: report a command's outcome back to the shell main process */
   reportMcpResult(result: McpCommandResult): void
   /** MCP bridge: announce that this tab's editor is ready for commands */

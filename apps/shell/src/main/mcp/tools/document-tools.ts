@@ -106,6 +106,29 @@ export type McpEditorCommandName =
   | 'save_document'
 
 /**
+ * U02: internal request attribution — WHO issued this request. Filled from the
+ * shell-issued call context only (never client input), consumed by the renderer
+ * dock's fact seam. Attribution is metadata: it never grants or withholds
+ * anything the binding layer authorizes (the `bnd:` namespace semantics are
+ * untouched by it).
+ */
+export interface CommandAttribution {
+  connectionId?: string
+}
+
+/**
+ * The authoritative attribution of one tool call, or undefined when no call
+ * context exists (a direct invocation outside the server). Fail-closed: a
+ * blank identity is no identity at all and is left off entirely.
+ */
+export function attributionOf(call?: { connectionId?: string }): CommandAttribution | undefined {
+  const connectionId = call?.connectionId
+  return typeof connectionId === 'string' && connectionId.trim() !== ''
+    ? { connectionId }
+    : undefined
+}
+
+/**
  * Visible-editor control: opens a docs tab and pushes editor commands into it,
  * so an external agent builds/edits a document the user can watch instead of
  * writing bytes behind the UI. Implemented in the shell main process
@@ -114,8 +137,17 @@ export type McpEditorCommandName =
 export interface DocsControl {
   /** open a fresh blank docs tab; resolves to its webContents id */
   openBlankTab: () => Promise<number>
-  /** run one editor command in that tab and resolve its result */
-  runCommand: (wcId: number, command: McpEditorCommandName, payload: unknown) => Promise<unknown>
+  /**
+   * Run one editor command in that tab and resolve its result. `attribution`
+   * rides the command message so the renderer can attribute a successful
+   * access to the calling connection; absent = no identity is conveyed.
+   */
+  runCommand: (
+    wcId: number,
+    command: McpEditorCommandName,
+    payload: unknown,
+    attribution?: CommandAttribution,
+  ) => Promise<unknown>
 }
 
 const DOCX_EXT = `.${generateExtension('docx')}`
@@ -505,9 +537,11 @@ function createDocxContentTools(deps: DocToolDeps, host: SessionHost): McpToolDe
         'index is what apply_ops and insert_content address. Long blocks are clipped for reading; ' +
         'use read_blocks for the full text of a block range.',
       inputSchema: { document: documentField },
-      handler: async (args) => {
+      handler: async (args, call) => {
         const wc = await target(args.document)
-        return docs.runCommand(wc, 'read_document', {})
+        // U02: an authorized READ carries the caller's authoritative identity —
+        // the dock attributes the successful read to exactly that connection
+        return docs.runCommand(wc, 'read_document', {}, attributionOf(call))
       },
     },
     {
@@ -529,13 +563,18 @@ function createDocxContentTools(deps: DocToolDeps, host: SessionHost): McpToolDe
           ),
         document: documentField,
       },
-      handler: async (args) => {
+      handler: async (args, call) => {
         const wc = await target(args.document)
-        return docs.runCommand(wc, 'read_blocks', {
-          startBlockIndex: args.startBlockIndex,
-          endBlockIndex: args.endBlockIndex,
-          ...(args.offset === undefined ? {} : { offset: args.offset }),
-        })
+        return docs.runCommand(
+          wc,
+          'read_blocks',
+          {
+            startBlockIndex: args.startBlockIndex,
+            endBlockIndex: args.endBlockIndex,
+            ...(args.offset === undefined ? {} : { offset: args.offset }),
+          },
+          attributionOf(call),
+        )
       },
     },
   ]

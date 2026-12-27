@@ -1,7 +1,11 @@
 import { existsSync } from 'node:fs'
 import { ipcMain, webContents } from 'electron'
 import type { DocsControl, McpEditorCommandName } from './tools/document-tools'
-import { isBindingHandle, targetBindings, type TargetBindingRegistry } from './tools/open-documents-tools'
+import {
+  isBindingHandle,
+  targetBindings,
+  type TargetBindingRegistry,
+} from './tools/open-documents-tools'
 
 /**
  * Shell-main half of the MCP → docs-editor bridge.
@@ -138,6 +142,26 @@ export function installDocsBridge(): void {
   })
 }
 
+/**
+ * U02 (connection-end wiring): relay ONE session's actual close to every docs
+ * tab that can accept commands. The renderer's bridge consumes this per-session
+ * terminal fact to end that connection's live presence on the documents it
+ * touched (history stays). Broadcast is safe: a renderer reports an end only
+ * for connections it actually saw (fail-closed on its side).
+ */
+export function notifyConnectionEnded(
+  connectionId: string,
+  reason: 'disconnect' | 'expiry' = 'disconnect',
+): void {
+  // fail-closed: a blank identity is no identity — relay to nobody
+  if (typeof connectionId !== 'string' || connectionId.trim() === '') return
+  for (const wcId of readyIds) {
+    const wc = webContents.fromId(wcId)
+    if (!wc || wc.isDestroyed()) continue
+    wc.send('docs:mcp-connection-end', { connectionId, reason })
+  }
+}
+
 export interface DocsBridgeDeps {
   /** open a fresh blank docs tab; returns its webContents id */
   openBlankTab: () => number
@@ -160,6 +184,7 @@ export function createDocsControl(deps: DocsBridgeDeps): DocsControl {
     wcId: number,
     command: McpEditorCommandName,
     payload: unknown,
+    attribution?: { connectionId?: string },
   ): Promise<unknown> => {
     const wc = webContents.fromId(wcId)
     if (!wc || wc.isDestroyed()) throw new Error('the target document is no longer open')
@@ -190,10 +215,16 @@ export function createDocsControl(deps: DocsBridgeDeps): DocsControl {
       }, COMMAND_TIMEOUT_MS)
       pending.set(requestId, { wcId, resolve, reject, timer })
     })
+    // U02 (read-success wiring): the AUTHORITATIVE calling connection rides the
+    // message so the renderer can attribute a successful read/change to who
+    // sent it. Attribution only — the authorization checks above are untouched
+    // by it, and no identity is ever invented here (absent stays absent).
+    const connectionId = attribution?.connectionId
     wc.send('docs:mcp-command', {
       requestId,
       command,
       payload,
+      ...(typeof connectionId === 'string' && connectionId.trim() !== '' ? { connectionId } : {}),
       ...(expectedRevision === undefined ? {} : { expectedRevision }),
     })
     const resolved = await result

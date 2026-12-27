@@ -5,7 +5,12 @@ import { z } from 'zod'
 import type { OpenDocumentTab, TabKind } from '../../../shared/tabs-api'
 import type { McpToolDefinition } from '../mcp-server'
 import { formatFamily, familyLabel, type EditorFamily } from './formats'
-import { sanitizeFileBase, uniquePathIn } from './document-tools'
+import {
+  sanitizeFileBase,
+  uniquePathIn,
+  attributionOf,
+  type CommandAttribution,
+} from './document-tools'
 
 /**
  * MCP access to the documents the *user* has open — the tab-manager's list of
@@ -48,8 +53,12 @@ const READABLE_KINDS: ReadonlySet<TabKind> = new Set<TabKind>([
 export interface OpenDocumentsControl {
   /** every editor tab the user can see (Home and chrome-free Present tabs excluded) */
   list: () => Promise<OpenDocumentTab[]>
-  /** live content of one open document, unsaved edits included */
-  read: (tab: OpenDocumentTab) => Promise<unknown>
+  /**
+   * Live content of one open document, unsaved edits included. `attribution`
+   * (U02) rides along to the family bridge so a successful read can be
+   * attributed to the calling connection; absent = no identity conveyed.
+   */
+  read: (tab: OpenDocumentTab, attribution?: CommandAttribution) => Promise<unknown>
   /**
    * Settle the document's unsaved changes and close its tab. `unsaved: 'save'`
    * writes first (to the document's own path, or into the default save folder
@@ -71,7 +80,7 @@ export interface OpenDocumentsControl {
    * agent-session surface omits it, which is how `bind`/`unbind` stay out of
    * agent sessions (their `open_documents` only lists and reads).
    */
-  readState?: (tab: OpenDocumentTab) => Promise<unknown>
+  readState?: (tab: OpenDocumentTab, attribution?: CommandAttribution) => Promise<unknown>
 }
 
 export interface OpenDocumentsDeps {
@@ -439,9 +448,7 @@ export function createOpenDocumentTools(deps: OpenDocumentsDeps): McpToolDefinit
         'edits included; read_diagram and apply_diagram_ops, where offered, read one page and ' +
         'change it.',
       inputSchema: {
-        action: z
-          .enum(['list', 'read', 'save', 'close', 'bind', 'unbind'])
-          .describe('what to do'),
+        action: z.enum(['list', 'read', 'save', 'close', 'bind', 'unbind']).describe('what to do'),
         target: z
           .string()
           .optional()
@@ -454,10 +461,12 @@ export function createOpenDocumentTools(deps: OpenDocumentsDeps): McpToolDefinit
           .optional()
           .describe('"close" only: save before closing (default), or discard the changes'),
       },
-      handler: async (args) => {
+      handler: async (args, call) => {
         if (!control) {
           throw new Error(`${PRODUCT_NAME} is not running, so its open documents are unreachable`)
         }
+        // U02: the authoritative attribution of this call — rides the read only
+        const attribution = attributionOf(call)
         const action = String(args.action ?? '')
         if (action === 'list') {
           const documents = await control.list()
@@ -503,7 +512,7 @@ export function createOpenDocumentTools(deps: OpenDocumentsDeps): McpToolDefinit
                 `("${doc.title}" is ${typeLabel(doc)})`,
             )
           }
-          const state = (await control.readState(doc)) as {
+          const state = (await control.readState(doc, attribution)) as {
             text?: unknown
             revision?: unknown
             selection?: unknown
@@ -557,7 +566,7 @@ export function createOpenDocumentTools(deps: OpenDocumentsDeps): McpToolDefinit
             title: doc.title,
             path: doc.filePath ?? null,
             dirty: doc.dirty,
-            content: await control.read(doc),
+            content: await control.read(doc, attribution),
           }
         }
 

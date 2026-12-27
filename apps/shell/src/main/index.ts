@@ -228,7 +228,7 @@ import {
 } from './mcp/app-mcp'
 import { createCliRunner } from './mcp/cli-runner'
 import { DEFAULT_MCP_PORT } from './mcp/mcp-server'
-import { createDocsControl, installDocsBridge } from './mcp/docs-bridge'
+import { createDocsControl, installDocsBridge, notifyConnectionEnded } from './mcp/docs-bridge'
 import { createSlidesControl } from './mcp/slides-bridge'
 import { createSheetsControl, installSheetsBridge } from './mcp/sheets-bridge'
 import { createOpenDocumentsControl, createOpenTargetResolver } from './mcp/open-documents-bridge'
@@ -10752,6 +10752,10 @@ app.whenReady().then(async () => {
     docsControl: mcpDocsControl,
     slidesControl: mcpSlidesControl,
     sheetsControl: mcpSheetsControl,
+    // U02 (connection-end wiring): a session's actual close is relayed to the
+    // docs tabs so the external-agent dock can end that connection's live
+    // presence (its history stays)
+    onConnectionEnd: ({ connectionId }) => notifyConnectionEnded(connectionId),
     // documents the user has open: the tab list plus each family's own bridge,
     // so an agent reaches a tab nobody but the user opened
     openDocumentsControl: createOpenDocumentsControl({

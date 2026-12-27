@@ -168,6 +168,8 @@ import {
 import { WRAP_OPTIONS } from './ContextMenu'
 import { CropDialog, CutoutDialog } from './PictureDialogs'
 import { useAiVisible } from '../ai-visibility'
+import { AgentDockEntry } from './AgentDockEntry'
+import { agentDockStrings } from '../agent-dock/strings'
 import {
   IconAlignCenter,
   IconAlignJustify,
@@ -288,6 +290,20 @@ interface RibbonProps {
   onSaveAs: () => void
   showAi: boolean
   onToggleAi: () => void
+  /**
+   * U02 external-agent dock (read-only candidate): the rocket entry's state.
+   * Absent/hasAgentAccess false = the pre-first-access AI group is exactly what
+   * it always was (DESIGN §1/§0.1 — no UI change before the first successful
+   * external access). Once true, the group reorganizes per DESIGN §3.1/§7:
+   * `AI 도우미 | 로켓 | AI 도구 목록 ▾` — the rocket right of the assistant
+   * button and the four existing AI features collected INTO the list (kept,
+   * never deleted).
+   */
+  agentDock?: {
+    hasAgentAccess: boolean
+    activeAgentCount: number
+    onOpenAgentDock: () => void
+  }
   section: SectionSettings | null
   onSection: (next: SectionSettings) => void
   /** Multi-section documents: index of the cursor's section (0-based); null for single-section */
@@ -708,6 +724,7 @@ function RibbonInner({
   onSaveAs,
   showAi,
   onToggleAi,
+  agentDock,
   section,
   onSection,
   activeSection,
@@ -801,6 +818,7 @@ function RibbonInner({
   onPagePreview,
 }: RibbonProps) {
   const { t, lang } = useI18n()
+  const dockUi = agentDockStrings(lang)
   const aiOn = useAiVisible()
   const collapse = useRibbonCollapse('aidocs.ribbonCollapsed', {
     collapse: t('ribbonCollapse'),
@@ -3167,6 +3185,91 @@ function RibbonInner({
                       </span>
                       <span>{aiSubscriptionText(lang, 'aiAssistant')}</span>
                     </button>
+                    {/* U02 (read-only candidate): from the first successful
+                        external access the AI group reorganizes per DESIGN
+                        §3.1/§7 — `AI 도우미 | 로켓 | AI 도구 목록 ▾`: the rocket
+                        entry immediately right of the assistant button (its own
+                        accessible name carries the live access count), then the
+                        AI tool list collecting the four existing AI features
+                        (kept, never deleted). Before that first access nothing
+                        here renders — the group stays exactly as it was. */}
+                    {agentDock?.hasAgentAccess && (
+                      <>
+                        <AgentDockEntry
+                          hasAgentAccess={agentDock.hasAgentAccess}
+                          activeAgentCount={agentDock.activeAgentCount}
+                          onOpenAgentDock={agentDock.onOpenAgentDock}
+                          labels={{
+                            openDock: dockUi.openDock,
+                            activeBadge: dockUi.activeBadge,
+                          }}
+                        />
+                        <div className="rb-split-wrap">
+                          <button
+                            className={`rb-big ai-entry ${dropdown === 'ai-tools' ? 'active' : ''}`}
+                            data-tip={dockUi.toolListTip}
+                            aria-haspopup="menu"
+                            aria-expanded={dropdown === 'ai-tools'}
+                            onClick={() =>
+                              setDropdown((v) => (v === 'ai-tools' ? null : 'ai-tools'))
+                            }
+                          >
+                            <span className="rb-big-icon">
+                              <IconCaret />
+                            </span>
+                            <span>{dockUi.toolList}</span>
+                          </button>
+                          {dropdown === 'ai-tools' && (
+                            <div data-rb-panel="" className="spacing-menu" role="menu">
+                              <button
+                                role="menuitem"
+                                onClick={() => {
+                                  setDropdown(null)
+                                  onAiPreset(t('aiSummarizePrompt'))
+                                }}
+                              >
+                                {t('aiSummarizeBtn')}
+                              </button>
+                              <button
+                                role="menuitem"
+                                onClick={() => {
+                                  setDropdown(null)
+                                  onAiPreset(
+                                    t(
+                                      editor.state.selection.empty
+                                        ? 'aiPolishPrompt'
+                                        : 'aiPolishSelectionPrompt',
+                                    ),
+                                  )
+                                }}
+                              >
+                                {t('aiPolishBtn')}
+                              </button>
+                              <button
+                                role="menuitem"
+                                onClick={() => {
+                                  setDropdown(null)
+                                  onAiPreset(t('aiTidyPrompt'))
+                                }}
+                              >
+                                {t('aiTidyBtn')}
+                              </button>
+                              <button
+                                role="menuitem"
+                                onClick={() => {
+                                  setDropdown(null)
+                                  onAiPreset(t('aiMindMapPrompt'))
+                                }}
+                              >
+                                {t('aiMindMapBtn')}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                    {!agentDock?.hasAgentAccess && (
+                      <>
                     <button
                       className="rb-big ai-entry"
                       disabled={docEmpty}
@@ -3291,6 +3394,8 @@ function RibbonInner({
                       </span>
                       <span>{t('aiMindMapBtn')}</span>
                     </button>
+                      </>
+                    )}
                   </div>
                   <div className="ribbon-group-label">
                     {aiSubscriptionText(lang, 'aiAssistant')}

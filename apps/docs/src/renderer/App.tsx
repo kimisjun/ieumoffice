@@ -424,12 +424,16 @@ import {
   save as saveImpl,
   saveIntoProject as saveIntoProjectImpl,
   templateDocBytes,
+  currentDocGeneration,
   writeRecoveryCopy as writeRecoveryCopyImpl,
   forgetRecoveryCopy,
   type FileActionContext,
   type PendingPdfExport,
 } from './file-actions'
 import { BlockIndex } from './pagination-index'
+import { AgentDockArea, ASSISTANT_SUBJECT } from './agent-dock/AgentDockArea'
+import { agentDockStore, agentTabId } from './agent-dock/agent-dock-store'
+import { agentDockStrings } from './agent-dock/strings'
 import { isPhasedContentPending } from './phased-content'
 import { sameSectionInfos } from './pagination-sections'
 import {
@@ -849,6 +853,19 @@ export function App() {
   spellcheckActiveRef.current = spellcheckActive
   /** Increments on every open/new document: AiPanel remounts by key to reset the conversation and history (save path changes don't bump it, so the session continues) */
   const [aiPanelKey, setAiPanelKey] = useState(0)
+  // U02 external-agent dock (read-only candidate): the reviewed U01 projection
+  // folded from the bridge's access facts, bound to this document's instance
+  // (generation) exactly like the document-owned run log. Nothing renders from
+  // it before the first successful external access of this document (DESIGN
+  // §1/§0.1 — the pre-access UI is untouched).
+  const agentDock = agentDockStore()
+  const [agentDockProjection, setAgentDockProjection] = useState(() => agentDock.projection())
+  const [agentSubject, setAgentSubject] = useState<string>(ASSISTANT_SUBJECT)
+  useEffect(() => {
+    agentDock.setDocumentKey(() => String(currentDocGeneration()))
+    setAgentDockProjection(agentDock.projection())
+    return agentDock.subscribe(() => setAgentDockProjection(agentDock.projection()))
+  }, [agentDock])
   const [ribbonTabRequest, setRibbonTabRequest] = useState<{ tab: string; nonce: number } | null>(
     null,
   )
@@ -2019,7 +2036,18 @@ export function App() {
   // from the shell main process and run against the live ctx (refs refresh per render).
   useEffect(() => {
     if (tornDown || !editor) return
-    return installMcpBridge({ getCtx: () => fileCtxRef.current })
+    return installMcpBridge({
+      getCtx: () => fileCtxRef.current,
+      // U02: the document instance (generation) every external access fact is
+      // bound to, and the dock's fact seam — the bridge reports only
+      // successful reads/changes under a shell-issued connection id (see
+      // mcp-bridge.ts). U02R: the shell now forwards that id with each read
+      // and relays per-session terminals, so an authorized read arms the dock
+      // and an actual close ends exactly that connection's live presence.
+      documentEpoch: () => String(currentDocGeneration()),
+      onDocumentAccess: (report) => agentDockStore().noteAccess(report),
+      onConnectionEnd: (report) => agentDockStore().noteConnectionEnd(report),
+    })
   }, [tornDown, editor])
 
   // Recompute the document-level line-height factor while editing:
@@ -7594,6 +7622,19 @@ export function App() {
         documentListPresets={documentLists}
         recentListPresets={recentLists}
         showAi={showAi}
+        agentDock={{
+          hasAgentAccess: agentDockProjection.showRocket,
+          activeAgentCount: agentDockProjection.activeAgentCount,
+          onOpenAgentDock: () => {
+            // DESIGN §14 "로켓 클릭 시 에이전트 도크에 바로 진입" — open the dock
+            // and go straight to the first agent tab (history included). Which
+            // panel opens by default stays a §13-6 screen-tuning decision; this
+            // candidate's default is the first agent tab, documented as such.
+            setShowAi(true)
+            const first = agentDockProjection.tabs[0]
+            setAgentSubject(first ? agentTabId(first) : ASSISTANT_SUBJECT)
+          },
+        }}
         section={sections[activeSection]?.settings ?? section}
         tableGridlines={tableGridlines}
         activeSection={sections.length > 1 ? activeSection : null}
@@ -7651,6 +7692,16 @@ export function App() {
               !aiSidebarEnabled && !aiDock.open ? ' ai-dock-off' : ''
             }`}
           >
+            {/* U02 (read-only candidate): the external-agent dock area wraps
+                the existing AI panel without touching it — the panel stays
+                mounted through every subject switch and dock arming, so its
+                chat draft and scroll survive (AgentDockArea contract) */}
+            <AgentDockArea
+              projection={agentDockProjection}
+              subject={agentSubject}
+              onSubjectChange={setAgentSubject}
+              strings={agentDockStrings(lang)}
+            >
             {/* always mounted: collapse must not drop state or in-flight runs */}
             <AiPanel
               key={aiPanelKey}
@@ -7687,6 +7738,7 @@ export function App() {
                 }
               }}
             />
+            </AgentDockArea>
           </div>
         )}
         <div className="app-content">

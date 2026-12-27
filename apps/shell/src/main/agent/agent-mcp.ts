@@ -218,11 +218,11 @@ export function withholdingSlides(control: SlidesControl): SlidesControl {
 export function withholdingOpenDocuments(control: OpenDocumentsControl): OpenDocumentsControl {
   return {
     list: () => control.list(),
-    read: async (tab) => {
+    read: async (tab, attribution) => {
       if (tab.kind === 'slides') {
         throw new Error('Read a presentation with read_deck, passing its id or path as `document`.')
       }
-      const content = await control.read(tab)
+      const content = await control.read(tab, attribution)
       if (tab.kind === 'markdown') return redactMarkdownSource(String(content))
       if (tab.kind === 'html') return redactHtmlSource(String(content))
       return content

@@ -34,7 +34,8 @@ vi.mock('electron', () => ({
 }))
 
 // imported after the electron mock is in place
-const { createDocsControl, installDocsBridge } = await import('../../src/main/mcp/docs-bridge')
+const { createDocsControl, installDocsBridge, notifyConnectionEnded } =
+  await import('../../src/main/mcp/docs-bridge')
 
 function reply(payload: Record<string, unknown>): void {
   mocks.ipcHandlers.get('docs:mcp-result')?.({ sender: { id: 7 } }, payload)
@@ -50,8 +51,9 @@ function dispatch(
   command: string,
   payload: unknown,
   result: Record<string, unknown> = { summary: 'ok', mutated: true, revision: 4, revisionAfter: 9 },
+  attribution?: { connectionId?: string },
 ): Promise<unknown> {
-  const promise = control.runCommand(7, command as never, payload)
+  const promise = control.runCommand(7, command as never, payload, attribution)
   // the bridge waits for readiness and then sends; answer whatever it sent
   queueMicrotask(() => {
     const sent = mocks.sends.at(-1)
@@ -165,5 +167,96 @@ describe('docs bridge target binding (C02 G-A/G-B)', () => {
     mocks.sends.length = 0
     await dispatch(control, 'insert_content', { html: '<p>x</p>', document: 't1' })
     expect(mocks.sends.at(-1)!.message.expectedRevision).toBeUndefined()
+  })
+})
+
+/**
+ * U02 read-success wiring: the AUTHORITATIVE shell connection identity rides
+ * the actual command message to the renderer, so a successful read can be
+ * attributed to who sent it (the renderer dock's fact seam consumes exactly
+ * this field). Attribution is metadata only — it never changes what the
+ * binding layer authorizes.
+ */
+describe('docs bridge connection identity relay (U02 read-success wiring)', () => {
+  it('an authorized read dispatched with its call identity carries that identity to the renderer', async () => {
+    const control = createDocsControl({ openBlankTab: () => 7, authorizeSave: () => {} })
+    mocks.sends.length = 0
+    await dispatch(
+      control,
+      'read_document',
+      {},
+      { text: 'body', revision: 3 },
+      { connectionId: 'conn-alpha' },
+    )
+    const sent = mocks.sends.at(-1)!
+    expect(sent.channel).toBe('docs:mcp-command')
+    expect(sent.message.command).toBe('read_document')
+    expect(sent.message.connectionId).toBe('conn-alpha')
+  })
+
+  it('a dispatch without attribution carries NO connection identity at all (never invented)', async () => {
+    const control = createDocsControl({ openBlankTab: () => 7, authorizeSave: () => {} })
+    mocks.sends.length = 0
+    await dispatch(control, 'read_document', {}, { text: 'body', revision: 3 })
+    const sent = mocks.sends.at(-1)!
+    expect(sent.message.connectionId).toBeUndefined()
+    // a blank identity is not an identity either: it is left off entirely
+    mocks.sends.length = 0
+    await dispatch(
+      control,
+      'read_document',
+      {},
+      { text: 'body', revision: 3 },
+      { connectionId: '' },
+    )
+    expect(mocks.sends.at(-1)!.message.connectionId).toBeUndefined()
+  })
+
+  it('attribution is metadata only — the binding gate and expectedRevision are untouched', async () => {
+    const bindings = createTargetBindingRegistry()
+    const binding = bindings.bind({
+      connectionId: 'conn-A',
+      tabId: 't1',
+      format: 'docx',
+      revision: 4,
+    })
+    const control = createDocsControl({
+      openBlankTab: () => 7,
+      authorizeSave: () => {},
+      bindings,
+    })
+    mocks.sends.length = 0
+    await dispatch(
+      control,
+      'insert_content',
+      { html: '<p>x</p>', document: binding.id },
+      { summary: 'ok', mutated: true, revision: 4, revisionAfter: 9 },
+      // attribution naming ANOTHER connection must not loosen the gate: the
+      // binding check runs exactly as before (this is a plain dispatch of the
+      // handle's own request; ownership is the tool layer's separate check)
+      { connectionId: 'conn-A' },
+    )
+    const sent = mocks.sends.at(-1)!
+    expect(sent.message.expectedRevision).toBe(4)
+    expect(sent.message.connectionId).toBe('conn-A')
+    expect(bindings.get(binding.id)?.revision).toBe(9)
+  })
+
+  it('the per-session terminal relay reaches every ready docs tab with the connection identity', () => {
+    mocks.sends.length = 0
+    notifyConnectionEnded('conn-alpha')
+    expect(mocks.sends).toHaveLength(1)
+    const sent = mocks.sends[0]!
+    expect(sent.channel).toBe('docs:mcp-connection-end')
+    expect(sent.message.connectionId).toBe('conn-alpha')
+    // actual close semantics: a session that just went away disconnected
+    expect(sent.message.reason).toBe('disconnect')
+  })
+
+  it('the terminal relay fails closed: a blank identity is relayed to nobody', () => {
+    mocks.sends.length = 0
+    notifyConnectionEnded('')
+    notifyConnectionEnded('   ')
+    expect(mocks.sends).toHaveLength(0)
   })
 })

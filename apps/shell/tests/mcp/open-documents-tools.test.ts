@@ -282,7 +282,11 @@ describe('open_documents tool', () => {
       dirty: true,
       content: outline,
     })
-    expect(read).toHaveBeenCalledWith(expect.objectContaining({ id: 't8', kind: 'mindmap' }))
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 't8', kind: 'mindmap' }),
+      // U02: the read also carries the call's attribution
+      expect.anything(),
+    )
   })
 
   it('reads an untitled document by its tab id', async () => {
@@ -371,7 +375,11 @@ describe('open_documents tool', () => {
     })
     expect(result.isError).toBeFalsy()
     expect(textOf(result.content)).toContain('# Chapter 1 of novel.epub')
-    expect(read).toHaveBeenCalledWith(expect.objectContaining({ id: 't9', kind: 'epub' }))
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 't9', kind: 'epub' }),
+      // U02: the read also carries the call's attribution
+      expect.anything(),
+    )
   })
 
   it('lists an open HWP document and reads its live content', async () => {
@@ -386,7 +394,11 @@ describe('open_documents tool', () => {
     })
     expect(result.isError).toBeFalsy()
     expect(textOf(result.content)).toContain('구분 | 연락처')
-    expect(read).toHaveBeenCalledWith(hwp)
+    expect(read).toHaveBeenCalledWith(
+      hwp,
+      // U02: the read also carries the call's attribution
+      expect.anything(),
+    )
   })
 
   it('lists an unknown target as an error that names what is open', async () => {
@@ -457,7 +469,9 @@ describe('document target bindings', () => {
     expect(binding.tabId).toBe('t1')
     expect(binding.revision).toBe(4)
     expect(binding.expiresAt).toBe(61_000)
-    expect(registry.check(binding.id)).toEqual(expect.objectContaining({ tabId: 't1', revision: 4 }))
+    expect(registry.check(binding.id)).toEqual(
+      expect.objectContaining({ tabId: 't1', revision: 4 }),
+    )
   })
 
   it('refuses a write through a released binding (해제)', () => {
@@ -514,7 +528,9 @@ describe('document target bindings', () => {
       format: 'docx',
       revision: 4,
     })
-    expect(() => registry.check(binding.id, { connectionId: 'conn-B' })).toThrow(/another connection/)
+    expect(() => registry.check(binding.id, { connectionId: 'conn-B' })).toThrow(
+      /another connection/,
+    )
     expect(() => registry.check(binding.id, { connectionId: 'conn-A' })).not.toThrow()
   })
 
@@ -596,7 +612,10 @@ describe('open_documents bind/unbind (target binding lifecycle)', () => {
     const registry = createTargetBindingRegistry()
     await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
     const result = jsonOf(
-      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+      await client!.callTool({
+        name: 'open_documents',
+        arguments: { action: 'bind', target: 't1' },
+      }),
     )
     expect(result.bound).toBe(true)
     expect(isBindingHandle(String(result.id))).toBe(true)
@@ -632,7 +651,10 @@ describe('open_documents bind/unbind (target binding lifecycle)', () => {
     const registry = createTargetBindingRegistry()
     await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
     const bound = jsonOf(
-      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+      await client!.callTool({
+        name: 'open_documents',
+        arguments: { action: 'bind', target: 't1' },
+      }),
     )
     const handle = String(bound.id)
     const unbound = jsonOf(
@@ -654,7 +676,10 @@ describe('open_documents bind/unbind (target binding lifecycle)', () => {
     const registry = createTargetBindingRegistry()
     await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
     const bound = jsonOf(
-      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+      await client!.callTool({
+        name: 'open_documents',
+        arguments: { action: 'bind', target: 't1' },
+      }),
     )
     const handle = String(bound.id)
     const closed = await client!.callTool({
@@ -674,7 +699,10 @@ describe('open_documents bind/unbind (target binding lifecycle)', () => {
     const registry = createTargetBindingRegistry()
     await startService(bindingControl(), { connectionId: 'conn-A', bindings: registry })
     const bound = jsonOf(
-      await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } }),
+      await client!.callTool({
+        name: 'open_documents',
+        arguments: { action: 'bind', target: 't1' },
+      }),
     )
     const handle = String(bound.id)
     // a second, valid connection that knows the handle but holds no binding on it
@@ -702,5 +730,51 @@ describe('open_documents bind/unbind (target binding lifecycle)', () => {
       expect(result.isError).toBe(true)
       expect(textOf(result.content)).toMatch(/not available/)
     }
+  })
+})
+
+/**
+ * U02 read-success wiring: the actual successful read of an open document is
+ * relayed to the family bridge WITH the calling session's authoritative
+ * connection identity — the exact identity the renderer's dock fact seam
+ * attributes the read to. Attribution rides the call context only: it is never
+ * client input, and it never changes what the tool authorizes.
+ */
+describe('open_documents read attribution (U02 read-success wiring)', () => {
+  it('a read through a real session hands the authoritative connection id to the control', async () => {
+    const control = controlOf()
+    await startService(control)
+    await client!.callTool({ name: 'open_documents', arguments: { action: 'read', target: 't1' } })
+    expect(control.read).toHaveBeenCalledTimes(1)
+    const [tab, attribution] = vi.mocked(control.read).mock.calls[0]!
+    expect(tab.id).toBe('t1')
+    // authoritative = the server-issued per-session identity, never the
+    // `anonymous` fallback attribution
+    expect(typeof attribution?.connectionId).toBe('string')
+    expect(attribution?.connectionId).toMatch(/^conn-/)
+    expect(attribution?.connectionId).not.toBe('anonymous')
+  })
+
+  it('bind relays the same identity on the read its binding state records', async () => {
+    const control = controlOf({
+      readState: vi.fn(async () => ({
+        text: 'body',
+        revision: 3,
+        selection: { from: 1, to: 1, empty: true, text: '' },
+      })),
+    })
+    await startService(control)
+    await client!.callTool({ name: 'open_documents', arguments: { action: 'bind', target: 't1' } })
+    expect(control.readState).toHaveBeenCalledTimes(1)
+    const [, attribution] = vi.mocked(control.readState).mock.calls[0]!
+    expect(attribution?.connectionId).toMatch(/^conn-/)
+  })
+
+  it('without a call context there is NO attribution — identity is never invented', async () => {
+    const control = controlOf()
+    const tools = createOpenDocumentTools({ defaultSaveDir: () => dir, control })
+    await tools[0]!.handler({ action: 'read', target: 't1' })
+    const [, attribution] = vi.mocked(control.read).mock.calls[0]!
+    expect(attribution).toBeUndefined()
   })
 })

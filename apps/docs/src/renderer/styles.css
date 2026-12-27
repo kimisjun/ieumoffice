@@ -586,6 +586,308 @@ html.genoffice-popover-open .ribbon-tabs {
   box-shadow: var(--docs-shadow-badge);
 }
 
+/* ---- U01 external-agent rocket entry (AgentDockEntry.tsx) ----
+ * One rocket for every external agent, separate from the existing AI
+ * assistant. Badge + flight flames only while agents currently access the
+ * document (data-agent-active), the rocket itself persists as the log entry
+ * point after the first access. */
+
+.agent-rocket {
+  /* flame ink + badge ink: fixed accents outside the theme ramp (mockup 04) */
+  --agent-rocket-flame: #ff9d5b;
+  --agent-rocket-badge-ink: #fff;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* approved mockup proportions: 21px glyph, 36px hit row, 40px min width */
+  height: 36px;
+  min-width: 40px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-primary);
+  cursor: pointer;
+  /* U02R right-slot fit: the badge deliberately overhangs the button box
+   * (top: -6px/right: -6px, DESIGN §2.1), so the entry reserves that overhang
+   * as its own trailing space — the badge floats over empty gap and NEVER
+   * covers the AI tool list beside it (canonical placement gate). */
+  margin-right: 8px;
+}
+
+.agent-rocket:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.agent-rocket-icon {
+  width: 21px;
+  height: 21px;
+}
+
+/* the flame is a static fixed accent glyph (DESIGN §2.1/§2.2): the rocket body
+ * and flame are static images and carry no animation in any motion mode */
+.agent-rocket-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 17px;
+  line-height: 15px;
+  font-size: 10px;
+  text-align: center;
+  color: var(--agent-rocket-badge-ink);
+  background: var(--danger);
+  border: 1px solid var(--agent-rocket-badge-ink);
+  border-radius: 12px;
+  box-shadow: var(--docs-shadow-badge);
+}
+
+/* ---- U02 left dock: collapsed agent tabs + one read-only selected pane
+ * (AgentDockTabs.tsx) — independent presentation, the native ai-dock/AiPanel
+ * dock is untouched and this is not wired into App yet. */
+
+.agent-dock-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  /* the dock root fills its host so the rail can divide the host's available
+     height (DESIGN §4.2) — the HOST owns the actual height, this component
+     invents no pixel value */
+  height: 100%;
+  box-sizing: border-box;
+
+  /* ---- DESIGN §5.1 transition knobs (tunable, §9 keeps the actual
+     times/courses open to final screen tuning). Defaults ride the product
+     motion token --transition-fast; a host or theme can retune any of these
+     by overriding the knob on .agent-dock-tabs (or an ancestor). Motion is
+     confined to color/opacity/transform — never layout — so the §4.2 height
+     fractions stay exact while anything transitions. */
+  --agent-dock-motion-select: var(--transition-fast); /* tab selection highlight */
+  --agent-dock-motion-content: var(--transition-fast); /* content switch fade */
+  --agent-dock-motion-shift: 4px; /* the small content movement (§5.1) */
+}
+
+.agent-dock-tabs-rail {
+  display: flex;
+  flex-direction: column;
+  /* the rail takes the available height the tabs divide — no gap: the
+     rectangular tabs tile it exactly and are separated by borders (§4.1) */
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* ---- DESIGN §4.2 — collapsed dock height split. Fractions of the rail's
+ * available height ONLY; §9 keeps the actual pixel values open, so nothing
+ * is hardcoded here. Totals include the AI assistant tab.
+ *   ≤5 (even): every tab is 1/total of the rail.
+ *   ≥6 (scroll): every tab keeps the 5-tab height (1/5 of the rail); the
+ *   assistant is pinned at the top 1/5 and ONLY the agent tabs scroll, in
+ *   the lower 4/5 region. No assistant (preserved agents-only contract):
+ *   the scroll region is the whole rail and each tab is 1/5 of it. */
+
+/* the agent wrapper stays mounted in even mode but contributes no box —
+   crossing the 5→6 boundary must not remount tabs (keyboard focus survives) */
+.agent-dock-tabs-rail[data-rail-mode='even'] .agent-dock-tabs-scroll {
+  display: contents;
+}
+
+.agent-dock-tabs-rail[data-rail-mode='even'] > .agent-dock-tab,
+.agent-dock-tabs-rail[data-rail-mode='even'] .agent-dock-tabs-scroll > .agent-dock-tab {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.agent-dock-tabs-rail[data-rail-mode='scroll'] > .agent-dock-tab {
+  flex: 0 0 20%; /* 1/5 of the rail, pinned (the assistant) */
+  min-height: 0;
+}
+
+.agent-dock-tabs-rail[data-rail-mode='scroll'] .agent-dock-tabs-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.agent-dock-tabs-rail[data-rail-mode='scroll'][data-assistant='true']
+  .agent-dock-tabs-scroll
+  > .agent-dock-tab {
+  flex: 0 0 25%; /* 25% of the 4/5 region = 1/5 of the rail */
+  min-height: 0;
+}
+
+.agent-dock-tabs-rail[data-rail-mode='scroll'][data-assistant='false']
+  .agent-dock-tabs-scroll
+  > .agent-dock-tab {
+  flex: 0 0 20%; /* region = whole rail: 1/5 of the rail */
+  min-height: 0;
+}
+
+/* expand/collapse control (separately named from the tabs, APG) */
+.agent-dock-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-dock-toggle:hover {
+  background: var(--hover);
+}
+
+/* collapsed dock: content stays mounted but hidden (collapse drops no state) */
+.agent-dock-content[hidden] {
+  display: none;
+}
+
+.agent-dock-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 8px;
+  border: none;
+  /* strictly rectangular tabs, separated by a hairline (§4.1: 서로 겹치지
+     않는 직사각형 영역). border-box keeps the §4.2 height split exact even
+     with the separator included. No min-height: the spec's division holds at
+     any rail height (§9 keeps the real pixel values open). */
+  box-sizing: border-box;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  overflow: hidden;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  /* §5.1 탭 클릭: the selection highlight changes smoothly — color only,
+     never layout (the §4.2 fractions stay exact mid-transition) */
+  transition: background-color var(--agent-dock-motion-select);
+}
+
+.agent-dock-tab:hover {
+  background: var(--hover);
+}
+
+.agent-dock-tab[aria-selected='true'] {
+  background: var(--hover);
+  font-weight: 600;
+}
+
+.agent-dock-tab-badge {
+  min-width: 17px;
+  line-height: 15px;
+  font-size: 10px;
+  text-align: center;
+  /* fixed accent outside the theme ramp, matching the mockup badge (mockup 04);
+     the raw value lives in a custom property (theming rule: raw colors only
+     when DEFINING a custom property, docs/standards.md) */
+  --agent-badge-fg: #fff;
+  color: var(--agent-badge-fg);
+  background: var(--danger);
+  border-radius: 12px;
+}
+
+.agent-dock-pane {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-primary);
+}
+
+.agent-dock-pane-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.agent-dock-pane-row {
+  margin: 0 0 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ---- DESIGN §5.1 내용 전환: the selected subject's content appears with a
+ * short fade and a small movement. The body is keyed by subject
+ * (AgentDockTabs.tsx) so every selection change re-mounts it in place and
+ * re-triggers this animation; the pane section itself never remounts (one
+ * panel, in-place content change). Opacity/transform only — no layout. */
+.agent-dock-pane-body {
+  animation: agent-dock-pane-in var(--agent-dock-motion-content) both;
+}
+
+@keyframes agent-dock-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--agent-dock-motion-shift));
+  }
+}
+
+/* ---- DESIGN §5.1 시스템의 모션 감소 설정을 존중한다: the knobs zero out
+ * (no transition duration anywhere) and the content fade never runs —
+ * nothing moves. Overridable knobs keep the timing tunable even here. */
+@media (prefers-reduced-motion: reduce) {
+  .agent-dock-tabs {
+    --agent-dock-motion-select: 0s;
+    --agent-dock-motion-content: 0s;
+    --agent-dock-motion-shift: 0px;
+  }
+
+  .agent-dock-pane-body {
+    animation: none;
+  }
+}
+
+/* ---- U02 wiring (read-only candidate): the DOCX left dock composition
+ * (agent-dock/AgentDockArea.tsx) over the EXISTING AI assistant panel.
+ * Before the first external access the composition adds NO box at all — the
+ * wrappers are `display: contents`, so the assistant panel lays out exactly
+ * as it always did (no UI change until the first successful access). After
+ * it, the agent dock area stacks above the assistant body; the block height
+ * is a tunable knob (the exact chrome unification with the collapsed dock
+ * rail is a DESIGN §9 item, not decided here). The assistant body hides with
+ * VISIBILITY only while an agent pane shows — never `display: none`, which
+ * resets scroll in real browsers — so the original assistant's draft and
+ * scroll survive every subject switch. */
+.agent-dock-area[data-agent-armed='false'],
+.agent-dock-area[data-agent-armed='false'] > .ai-assistant-host {
+  display: contents;
+}
+
+.agent-dock-area[data-agent-armed='true'] {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.agent-dock-area[data-agent-armed='true'] > .agent-dock-tabs {
+  flex: 0 0 var(--agent-dock-area-height, 40%);
+  min-height: 0;
+  width: auto;
+}
+
+.agent-dock-area[data-agent-armed='true'] > .ai-assistant-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.ai-assistant-host[data-pane-visible='false'] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* ---- ribbon body ---- */
 
 .ribbon-body {

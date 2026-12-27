@@ -251,3 +251,122 @@ describe('MCP server for an agent session (decision 0032)', () => {
     await client.close()
   })
 })
+
+/**
+ * U02 connection-end wiring: the shell session layer is the producer of the
+ * per-session terminal fact. When a session actually closes (transport close,
+ * or the server stopping), the authoritative connection identity it was issued
+ * is relayed exactly once — that identity is what the renderer dock uses to
+ * end live presence. A late completion after the terminal is the renderer
+ * seam's fail-closed duty (agent-dock-read-seam.test.ts).
+ */
+describe('MCP server per-session terminal relay (U02 connection-end wiring)', () => {
+  /** tools exposing the call's own authoritative identity plus the plain ones */
+  const ID_TOOLS: McpToolDefinition[] = [
+    ...TOOLS,
+    {
+      name: 'whoami',
+      description: 'the connection identity this call is attributed to',
+      handler: (_args, call) => ({ connectionId: call?.connectionId ?? 'no-call-context' }),
+    },
+  ]
+
+  async function startRelayService(ended: string[]): Promise<number> {
+    const port = await freePort()
+    service = new McpServerService({
+      port,
+      tools: ID_TOOLS,
+      onConnectionEnd: (connection) => ended.push(connection.connectionId),
+    })
+    await service.start()
+    return port
+  }
+
+  async function connectTo(port: number): Promise<Client> {
+    const client = new Client({ name: 'lifecycle-test', version: '0.0.0' })
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)))
+    return client
+  }
+
+  /** poll until the condition holds (transport close callbacks are async) */
+  async function until(holds: () => boolean): Promise<void> {
+    const deadline = Date.now() + 5_000
+    while (!holds()) {
+      if (Date.now() > deadline) throw new Error('condition never held')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+
+  it('a session close relays its authoritative connection identity exactly once', async () => {
+    const ended: string[] = []
+    const port = await startRelayService(ended)
+    const client = await connectTo(port)
+    const who = await client.callTool({ name: 'whoami', arguments: {} })
+    const identity = JSON.parse((who.content as Array<{ text: string }>)[0]!.text) as {
+      connectionId: string
+    }
+    // the relayed identity is the same authoritative one the call carried
+    expect(identity.connectionId).toMatch(/^conn-/)
+    expect(ended).toEqual([]) // nothing ends while the session is live
+
+    // actual close semantics: the streamable transport's explicit session
+    // termination (DELETE) is what the server observes as the close
+    const transport = client.transport as StreamableHTTPClientTransport & {
+      terminateSession: () => Promise<void>
+    }
+    await transport.terminateSession()
+    await until(() => ended.length >= 1)
+    // give any duplicate a chance to show before asserting exactly-once
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(ended).toEqual([identity.connectionId])
+
+    // closing the client afterwards is silent: the terminal already fired
+    await client.close()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(ended).toEqual([identity.connectionId])
+  })
+
+  it('one close ends exactly its own session — a legacy SSE disconnect is a close too', async () => {
+    const ended: string[] = []
+    const port = await startRelayService(ended)
+    // a legacy SSE session: dropping its stream IS the observable close
+    const sse = new Client({ name: 'lifecycle-sse', version: '0.0.0' })
+    await sse.connect(new SSEClientTransport(new URL(`http://127.0.0.1:${port}/sse`)))
+    const sseWho = await sse.callTool({ name: 'whoami', arguments: {} })
+    const sseId = JSON.parse((sseWho.content as Array<{ text: string }>)[0]!.text) as {
+      connectionId: string
+    }
+    const http = await connectTo(port)
+    const httpWho = await http.callTool({ name: 'whoami', arguments: {} })
+    const httpId = JSON.parse((httpWho.content as Array<{ text: string }>)[0]!.text) as {
+      connectionId: string
+    }
+
+    await sse.close()
+    await until(() => ended.length >= 1)
+    expect(ended).toEqual([sseId.connectionId])
+
+    const transport = http.transport as StreamableHTTPClientTransport & {
+      terminateSession: () => Promise<void>
+    }
+    await transport.terminateSession()
+    await until(() => ended.length >= 2)
+    // two sessions, two identities, one terminal each
+    expect(new Set(ended)).toEqual(new Set([sseId.connectionId, httpId.connectionId]))
+    await http.close()
+  })
+
+  it('stopping the server ends every remaining session (actual close, not silence)', async () => {
+    const ended: string[] = []
+    const port = await startRelayService(ended)
+    const client = await connectTo(port)
+    const who = await client.callTool({ name: 'whoami', arguments: {} })
+    const identity = JSON.parse((who.content as Array<{ text: string }>)[0]!.text) as {
+      connectionId: string
+    }
+    await service!.stop()
+    await until(() => ended.length >= 1)
+    expect(ended).toContain(identity.connectionId)
+    await client.close()
+  })
+})

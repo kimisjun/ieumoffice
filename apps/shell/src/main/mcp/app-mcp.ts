@@ -1,5 +1,10 @@
 import { PRODUCT_NAME } from '@genoffice/i18n'
-import { McpServerService, DEFAULT_MCP_PORT, type McpToolDefinition } from './mcp-server'
+import {
+  McpServerService,
+  DEFAULT_MCP_PORT,
+  type McpToolDefinition,
+  type McpConnectionInfo,
+} from './mcp-server'
 import { McpLogger } from './mcp-logger'
 import type { CliRunner } from './cli-runner'
 import { createDocumentTools, documentDriver, type DocsControl } from './tools/document-tools'
@@ -59,6 +64,12 @@ export interface McpRuntimeDeps {
   diagramControl?: DiagramControl
   /** where the MCP log file lives (userData); logging is unavailable without it */
   logFilePath?: string
+  /**
+   * U02 (connection-end wiring): a session's actual close, with the
+   * authoritative connection identity it was issued — relayed to the docs
+   * renderer dock (the shell's own lifecycle fact, not client input).
+   */
+  onConnectionEnd?: (connection: McpConnectionInfo) => void
 }
 
 export interface McpSettings {
@@ -214,6 +225,8 @@ function ensureService(): McpServerService {
       toolsFactory: buildTools,
       logger: mcpLogger,
       version: deps.version,
+      // U02: the per-session terminal relay, when the runtime provides one
+      ...(deps.onConnectionEnd ? { onConnectionEnd: deps.onConnectionEnd } : {}),
     })
   }
   return service

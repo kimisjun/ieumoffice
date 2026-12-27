@@ -81,6 +81,14 @@ export interface McpServerOptions {
    * server the person turns on under Integrations has none.
    */
   token?: string
+  /**
+   * U02 (connection-end wiring): the per-session terminal relay — called
+   * EXACTLY ONCE per issued connection identity when its session actually
+   * closes (transport close, or the server stopping). This is the producer
+   * seam of the connection-end fact the docs dock consumes; a connection id is
+   * terminal for its life and never revived (a reconnect gets a fresh id).
+   */
+  onConnectionEnd?: (connection: McpConnectionInfo) => void
 }
 
 /** What a client session is served by: the SDK's high-level or low-level server */
@@ -108,6 +116,10 @@ export class McpServerService {
   private readonly sessionServers = new Map<string, McpSessionServer>()
   private readonly streamableTransports = new Map<string, StreamableHTTPServerTransport>()
   private readonly legacyTransports = new Map<string, SSEServerTransport>()
+  /** U02: the connection identity each session was issued (terminal relay) */
+  private readonly sessionConnections = new Map<string, McpConnectionInfo>()
+  /** connection ids whose terminal already fired (exactly-once) */
+  private readonly endedConnectionIds = new Set<string>()
   private readonly sockets = new Set<Socket>()
 
   /** bumps on stop so an in-flight start cannot bind after cancellation */
@@ -123,9 +135,24 @@ export class McpServerService {
     this.maxListenAttempts = options.maxListenAttempts ?? 5
     this.listenRetryDelayMs = options.listenRetryDelayMs ?? LISTEN_RETRY_DELAY_MS
     this.token = options.token
+    this.onConnectionEnd = options.onConnectionEnd
   }
 
   private readonly token?: string | undefined
+  private readonly onConnectionEnd?: ((connection: McpConnectionInfo) => void) | undefined
+
+  /**
+   * U02: a session is gone — relay its connection's terminal exactly once
+   * (actual close semantics; the id is never revived).
+   */
+  private endSession(sessionId: string): void {
+    const connection = this.sessionConnections.get(sessionId)
+    if (!connection) return
+    this.sessionConnections.delete(sessionId)
+    if (this.endedConnectionIds.has(connection.connectionId)) return
+    this.endedConnectionIds.add(connection.connectionId)
+    this.onConnectionEnd?.(connection)
+  }
 
   isRunning(): boolean {
     return this.running
@@ -142,10 +169,10 @@ export class McpServerService {
 
   // ── tool registration ─────────────────────────────────────────────────────
 
-  private createSessionServer(): McpSessionServer {
+  private createSessionServer(connection: McpConnectionInfo): McpSessionServer {
     // C03: one connection identity per client session — the calling party that
-    // every tool call from this connection is attributed to
-    const connection: McpConnectionInfo = { connectionId: `conn-${randomUUID()}` }
+    // every tool call from this connection is attributed to (the caller creates
+    // it so the same identity can be relayed at the session's terminal)
     if (this.serverFactory) return this.serverFactory(connection)
     const server = new McpServer({ name: PRODUCT_NAME, version: this.version })
     // a factory gives each connected client its own tool instances (session
@@ -281,15 +308,21 @@ export class McpServerService {
       created.onclose = () => {
         this.streamableTransports.delete(newSessionId)
         this.sessionServers.delete(newSessionId)
+        // U02: the session actually closed — its connection's terminal fires
+        this.endSession(newSessionId)
       }
       this.streamableTransports.set(newSessionId, created)
-      const server = this.createSessionServer()
+      // U02: the issued identity is kept for the session's terminal relay
+      const connection: McpConnectionInfo = { connectionId: `conn-${randomUUID()}` }
+      this.sessionConnections.set(newSessionId, connection)
+      const server = this.createSessionServer(connection)
       this.sessionServers.set(newSessionId, server)
       try {
         await server.connect(created)
       } catch (error) {
         this.streamableTransports.delete(newSessionId)
         this.sessionServers.delete(newSessionId)
+        this.endSession(newSessionId)
         throw error
       }
       transport = created
@@ -322,11 +355,16 @@ export class McpServerService {
       clearInterval(heartbeat)
       this.legacyTransports.delete(sessionId)
       this.sessionServers.delete(sessionId)
+      // U02: the stream actually closed — its connection's terminal fires
+      this.endSession(sessionId)
     }
     res.on('close', cleanup)
     res.on('error', cleanup)
 
-    const server = this.createSessionServer()
+    // U02: the issued identity is kept for the session's terminal relay
+    const connection: McpConnectionInfo = { connectionId: `conn-${randomUUID()}` }
+    this.sessionConnections.set(sessionId, connection)
+    const server = this.createSessionServer(connection)
     this.sessionServers.set(sessionId, server)
     try {
       await server.connect(transport)
@@ -540,6 +578,9 @@ export class McpServerService {
     }
     this.streamableTransports.clear()
     this.sessionServers.clear()
+    // U02: stopping is an actual close for every session still tracked — its
+    // connection's terminal fires even when a transport close callback did not
+    for (const sessionId of [...this.sessionConnections.keys()]) this.endSession(sessionId)
 
     for (const socket of this.sockets) socket.destroy()
     this.sockets.clear()

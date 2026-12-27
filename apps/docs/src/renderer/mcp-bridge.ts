@@ -2,6 +2,11 @@ import type { Editor } from '@tiptap/react'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { BLANK_BULLET_NUM_ID, BLANK_ORDERED_NUM_ID } from '@genoffice/docx-engine'
 import type { McpCommandMessage, McpCommandResult, McpRunState, McpRunSummary } from '../shared/ipc'
+import {
+  isAuthoritativeConnectionId,
+  type ExternalConnectionEndReport,
+  type ExternalDocumentAccessReport,
+} from './agent-dock/agent-dock-store'
 import { executeTool, markDocSeen } from './ai/tools'
 import { captureRollbackSnapshot } from './ai/rollback-snapshot'
 import { findNumId, type NumIds } from './ai/protocol'
@@ -41,6 +46,23 @@ export interface McpBridgeDeps {
    * `snapshot` is the work's single rollback point once registered.
    */
   onRun?: (receipt: ExternalRunReceipt) => void
+  /**
+   * U02 (external-agent dock, read-only candidate): the document INSTANCE
+   * epoch (generation) every access fact is bound to — captured when a request
+   * starts. Absent = requests are unbound and no access is ever reported
+   * (fail-closed).
+   */
+  documentEpoch?: () => string
+  /**
+   * U02: the exact external-access seam of the agent dock. Called only at the
+   * RESULT COMPLETION of a SUCCESSFUL request that reads or changes this
+   * document (a denied/failed request reports nothing), only under a real
+   * shell-issued connection id (the `anonymous` fallback attribution is never
+   * identity), and bound to the instance epoch the request started on.
+   */
+  onDocumentAccess?: (report: ExternalDocumentAccessReport) => void
+  /** U02: bridge teardown ends this document's live connections (history stays) */
+  onConnectionEnd?: (report: ExternalConnectionEndReport) => void
 }
 
 /** C03: one external work unit's record — what its results are attributed to */
@@ -518,6 +540,96 @@ async function executeRun(
 }
 
 /**
+ * U02 (external-agent dock, read-only candidate): the bridge's half of the
+ * dock's fact seam. It reports only what this bridge actually OBSERVED — a
+ * successful read/change of THIS document under an authoritative connection
+ * id — and never derives identity from anything the client sent: the
+ * `anonymous` fallback attribution is not identity, so those requests report
+ * nothing at all. Failures, refusals and cancel markers report nothing (a
+ * denied access opens nothing).
+ *
+ * U02R lifecycle: the per-session terminal relay (the shell's
+ * `docs:mcp-connection-end`) ends exactly the connection it names — bound to
+ * the LATEST instance epoch that connection touched (a stale first epoch
+ * across a document swap would leave the new instance's presence unclosed),
+ * a terminal is reported exactly once (a terminal id is never revived), and a
+ * completion landing AFTER its connection's terminal is rejected before it
+ * could ever open presence again.
+ */
+interface AccessReporter {
+  report(message: McpCommandMessage, documentEpoch: string, mutating: boolean): void
+  /** one session's actual close ends its connection here (fail-closed) */
+  end(connectionId: string, reason: ExternalConnectionEndReport['reason']): void
+  /** bridge teardown: every connection this document saw ends (history stays) */
+  endAll(): void
+}
+
+interface SeenConnection {
+  /** the LATEST instance epoch this connection's accesses touched */
+  documentEpoch: string
+  /** its terminal is already reported — the id is never revived */
+  ended: boolean
+}
+
+function createAccessReporter(deps: McpBridgeDeps): AccessReporter {
+  /** connection id → its latest-touched instance epoch and terminal state */
+  const seen = new Map<string, SeenConnection>()
+  return {
+    report(message, documentEpoch, mutating) {
+      const emit = deps.onDocumentAccess
+      const connectionId = message.connectionId
+      if (!emit) return
+      if (!isAuthoritativeConnectionId(connectionId)) return
+      if (documentEpoch === '') return
+      const prior = seen.get(connectionId)
+      // reject late completion after terminal: this id already closed and is
+      // never revived (a reconnect gets a fresh id)
+      if (prior?.ended) return
+      // latest applicable epoch: every accepted access refreshes the epoch the
+      // connection's close will be bound to (never the stale first one)
+      seen.set(connectionId, { documentEpoch, ended: false })
+      emit({
+        connectionId,
+        documentKey: documentEpoch,
+        documentEpoch,
+        ok: true,
+        access: mutating ? 'work' : 'read',
+      })
+    },
+    end(connectionId, reason) {
+      const emit = deps.onConnectionEnd
+      if (!emit) return
+      if (!isAuthoritativeConnectionId(connectionId)) return
+      const prior = seen.get(connectionId)
+      // fail-closed: a terminal for a connection this document never saw
+      // reports nothing — and one already ended is never reported twice
+      if (!prior || prior.ended) return
+      seen.set(connectionId, { ...prior, ended: true })
+      emit({
+        connectionId,
+        reason,
+        documentKey: prior.documentEpoch,
+        documentEpoch: prior.documentEpoch,
+      })
+    },
+    endAll() {
+      const emit = deps.onConnectionEnd
+      if (!emit) return
+      for (const [connectionId, entry] of seen) {
+        if (entry.ended) continue
+        emit({
+          connectionId,
+          reason: 'disconnect',
+          documentKey: entry.documentEpoch,
+          documentEpoch: entry.documentEpoch,
+        })
+      }
+      seen.clear()
+    },
+  }
+}
+
+/**
  * C03: one request's whole life — join (or open) its work, run the command,
  * then move the work's lifetime according to what happened. Every outcome,
  * success or failure, carries the run summary so callers see what their edit is
@@ -527,10 +639,15 @@ async function runCommand(
   deps: McpBridgeDeps,
   tracker: RevisionTracker,
   recorder: RunRecorder,
+  reporter: AccessReporter,
   message: McpCommandMessage,
 ): Promise<McpCommandResult> {
   const requestId = message.requestId
   const mutating = isMutatingCommand(message.command, message.payload)
+  // U02: the instance epoch this request STARTED on — the binding every later
+  // access fact carries (a fact bound to a superseded instance is dropped by
+  // the store's stale-epoch gate, never re-attributed to the new one)
+  const documentEpochAtStart = deps.documentEpoch?.() ?? ''
   const ctx = deps.getCtx()
   const editor = ctx.editor
   const revisionBefore = editor && ctx.doc ? revisionOf(tracker, editor) : null
@@ -562,6 +679,14 @@ async function runCommand(
       }
     }
     const result = await executeRun(deps, tracker, message, receipt)
+    // U02: the RESULT COMPLETION of a successful read/change of THIS document
+    // is the dock's external access event — denied/failed requests and cancel
+    // markers never reach here (they report nothing: a denied access opens
+    // nothing), and save_document (no read, no document change) is not an
+    // access of the live document
+    if (message.command === 'read_document' || message.command === 'read_blocks' || mutating) {
+      reporter.report(message, documentEpochAtStart, mutating)
+    }
     if (record) {
       // a real change landed only when the executor says so — reads, dry-runs
       // and no-op batches stay at zero changes
@@ -650,6 +775,15 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
       }),
     ...(deps.onRun ? { onRun: deps.onRun } : {}),
   })
+  // U02: the agent-dock access seam — this bridge reports only what it saw
+  const reporter = createAccessReporter(deps)
+  // U02R: the per-session terminal relay — one session's actual close ends
+  // exactly the connection it names; the reporter decides what this document
+  // actually saw (fail-closed for strangers and repeats)
+  const offConnectionEnd = desktop.onMcpConnectionEnd?.((message) => {
+    if (!message || typeof message.connectionId !== 'string') return
+    reporter.end(message.connectionId, message.reason === 'expiry' ? 'expiry' : 'disconnect')
+  })
   const unsubscribe = desktop.onMcpCommand((message: McpCommandMessage) => {
     if (!message || typeof message.requestId !== 'string') return
     queue = queue.then(async () => {
@@ -657,7 +791,7 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
       // last-resort net so an unexpected throw still answers the request
       let result: McpCommandResult
       try {
-        result = await runCommand(deps, tracker, recorder, message)
+        result = await runCommand(deps, tracker, recorder, reporter, message)
       } catch (error) {
         result = {
           requestId: message.requestId,
@@ -678,6 +812,9 @@ export function installMcpBridge(deps: McpBridgeDeps): () => void {
     cancelled = true
     // C03: the document is going away — no open work survives its document
     recorder.cancelOpen()
+    // U02: the document's live connections end with it (its history stays)
+    reporter.endAll()
+    offConnectionEnd?.()
     unsubscribe()
   }
 }
